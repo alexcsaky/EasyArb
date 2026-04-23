@@ -97,3 +97,57 @@ def test_elicit_preferences_retries_on_invalid_schema():
     result = elicit_preferences(client, issues_spec=[], transcript=[])
     assert isinstance(result, UtilityFunction)
     assert fake_anthropic.messages.create.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# present_proposal tests
+# ---------------------------------------------------------------------------
+from src.models import Proposal, RatificationResponse, RejectionCategory
+from src.principal import Principal, QuestionIntent, ScriptedBackend, ScriptedReplies
+
+
+def _scripted_principal(replies: dict) -> Principal:
+    return Principal(backend=ScriptedBackend(
+        replies=ScriptedReplies(entries=replies, fallback="...")
+    ))
+
+
+def _empty_rationale_dict() -> dict:
+    return {"settlement_summary": "OK", "why_this": "OK", "issue_rationales": []}
+
+
+def test_delegate_accept_path(pence):
+    d = Delegate(party=Party.A)
+    proposal = Proposal(
+        settlement={"payment_amount": "8500"},
+        rationale=_empty_rationale_dict(),
+    )
+    principal = _scripted_principal({QuestionIntent.RATIFY_PROPOSAL: "accept"})
+    response = d.present_proposal(proposal, principal)
+    assert response.verdict == "accept"
+    assert response.rejection_reason is None
+
+
+def test_delegate_reject_with_structured_reason(pence):
+    d = Delegate(party=Party.A)
+    proposal = Proposal(
+        settlement={"payment_amount": "7000"},
+        rationale=_empty_rationale_dict(),
+    )
+    principal = _scripted_principal({
+        QuestionIntent.RATIFY_PROPOSAL: "reject",
+        QuestionIntent.REJECT_REASON: "payment_amount: too low. I need at least 9000.",
+    })
+    response = d.present_proposal(proposal, principal)
+    assert response.verdict == "reject"
+    assert response.rejection_reason is not None
+    assert response.rejection_reason.category is RejectionCategory.PAYMENT_AMOUNT
+    assert "9000" in response.rejection_reason.free_text
+
+
+def test_delegate_terminate_path(pence):
+    d = Delegate(party=Party.A)
+    proposal = Proposal(settlement={}, rationale={"settlement_summary": "", "why_this": "", "issue_rationales": []})
+    principal = _scripted_principal({QuestionIntent.RATIFY_PROPOSAL: "terminate"})
+    response = d.present_proposal(proposal, principal)
+    assert response.verdict == "terminate"

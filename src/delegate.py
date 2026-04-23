@@ -20,7 +20,15 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from src.clients import RoleClient
 from src.firewall import PrivateState
-from src.models import IssueType, OutcomeValue, Party
+from src.models import (
+    IssueType,
+    OutcomeValue,
+    Party,
+    Proposal,
+    RatificationResponse,
+    RejectionCategory,
+    RejectionReason,
+)
 from src.utility import IssueDefinition, UtilityFunction, ValueMap
 
 
@@ -86,6 +94,53 @@ class Delegate:
             utility_json=priv["utility_json"],
             batna_pence=priv["batna_pence"],
         )
+
+    def present_proposal(
+        self,
+        proposal: Proposal,
+        principal: "Principal",
+    ) -> RatificationResponse:
+        """Show the proposal to the principal and parse their verdict.
+
+        The principal returns "accept" | "reject" | "terminate". On reject, a
+        follow-up `QuestionIntent.REJECT_REASON` elicits a structured reason.
+        """
+        # Local import to avoid circular (principal imports personas which has
+        # no issue here; but keeping models as the type source prevents cycles).
+        from src.principal import Principal as _Principal, QuestionIntent
+        verdict_raw = principal.respond(
+            question=f"Proposal: {proposal.settlement}. Accept, reject, or terminate?",
+            intent=QuestionIntent.RATIFY_PROPOSAL,
+        ).strip().lower()
+
+        if verdict_raw.startswith("accept"):
+            return RatificationResponse(verdict="accept")
+        if verdict_raw.startswith("terminate"):
+            return RatificationResponse(verdict="terminate")
+
+        # Reject path.
+        reason_raw = principal.respond(
+            question="Please state the reason for rejection.",
+            intent=QuestionIntent.REJECT_REASON,
+        )
+        category = self._parse_rejection_category(reason_raw)
+        return RatificationResponse(
+            verdict="reject",
+            rejection_reason=RejectionReason(
+                category=category,
+                free_text=reason_raw,
+            ),
+        )
+
+    @staticmethod
+    def _parse_rejection_category(text: str) -> RejectionCategory:
+        """Pick a category by searching for category keywords in the free text."""
+        lower = text.lower()
+        for cat in RejectionCategory:
+            key = cat.value.replace("_", " ")
+            if cat.value in lower or key in lower:
+                return cat
+        return RejectionCategory.OTHER
 
 
 # ---------------------------------------------------------------------------

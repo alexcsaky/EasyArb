@@ -45,3 +45,35 @@ class OutcomeValue(BaseModel):
 
     def as_key(self) -> str:
         return str(self.raw)
+
+
+class RejectionCategory(str, Enum):
+    PAYMENT_AMOUNT = "payment_amount"
+    TIMELINE = "timeline"
+    SPECIFIC_CLAUSE = "specific_clause"
+    OVERALL_UNACCEPTABLE = "overall_unacceptable"
+    OTHER = "other"
+
+
+class RejectionReason(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    category: RejectionCategory
+    free_text: str
+
+
+class Proposal(BaseModel):
+    """A settlement proposal + accompanying rationale.
+
+    `rationale` is typed as `dict` rather than the `Rationale` Pydantic model
+    to keep `models.py` free of any import from `mediator.py`. Callers that
+    need the structured form wrap/unwrap via `Rationale.model_validate`.
+    """
+    model_config = ConfigDict(frozen=True)
+    settlement: dict[str, str]
+    rationale: dict
+
+
+class RatificationResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    verdict: str   # "accept" | "reject" | "terminate"
+    rejection_reason: RejectionReason | None = None
