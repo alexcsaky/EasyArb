@@ -1,0 +1,18 @@
+{% extends "layout.html" %}
+{% block title %}EasyArb — Welcome{% endblock %}
+{% block role_badge %}{% include "partials/role_badge.html" %}{% endblock %}
+{% block progress_bar %}{% include "partials/progress_bar.html" %}{% endblock %}
+{% block content %}
+  <h1 class="text-2xl font-semibold mb-4">Resolve your dispute, faster.</h1>
+  <p class="text-stone-600 mb-6 leading-relaxed">
+    EasyArb is a dispute-resolution tool. Over the next ~15 minutes you'll
+    describe both parties' positions in turn. We'll compute a settlement
+    that both would prefer to escalating. You can use autofill to see a
+    worked example instead.
+  </p>
+  <form method="post" action="/step/1/advance">
+    <button type="submit" class="rounded-md bg-indigo-600 text-white px-4 py-2 font-medium hover:bg-indigo-700">
+      Start
+    </button>
+  </form>
+{% endblock %}
