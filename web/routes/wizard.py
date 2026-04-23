@@ -269,3 +269,69 @@ async def step_5_post(
     redir = RedirectResponse(url="/step/6", status_code=303)
     _set_cookie_if_new(redir, session, is_new)
     return redir
+
+
+# ---------------------------------------------------------------------------
+# Screen 6 — Party A BATNA
+# ---------------------------------------------------------------------------
+
+
+def _render_party_a_batna(request: Request, session: WizardSession, error: str | None = None, status: int = 200):
+    templates = request.app.state.templates
+    return templates.TemplateResponse(
+        request,
+        "step_06_party_a_batna.html",
+        {
+            "current_step": 6,
+            "total_steps": 14,
+            "active_role": session.active_role,
+            "draft": session.party_a_draft,
+            "error": error,
+        },
+        status_code=status,
+    )
+
+
+@router.get("/step/6", response_class=HTMLResponse)
+async def step_6_get(request: Request):
+    session, is_new = _session_from_request(request)
+    if session.active_role in ("party_b", "sealed"):
+        return RedirectResponse(url="/step/9", status_code=303)
+    rendered = _render_party_a_batna(request, session)
+    _set_cookie_if_new(rendered, session, is_new)
+    return rendered
+
+
+@router.post("/step/6")
+async def step_6_post(
+    request: Request,
+    batna_escalation: str = Form(...),
+    batna_cost_pounds: str = Form(...),
+    batna_duration_months: str = Form(...),
+    batna_p_success: str = Form(...),
+    batna_p_collection: str = Form(...),
+):
+    session, is_new = _session_from_request(request)
+    try:
+        p_success = float(batna_p_success)
+        p_collection = float(batna_p_collection)
+        if not (0.0 <= p_success <= 1.0 and 0.0 <= p_collection <= 1.0):
+            raise ValueError("probability must be in [0,1]")
+        d = session.party_a_draft
+        d.batna_escalation = batna_escalation
+        d.batna_cost_pence = int(float(batna_cost_pounds) * 100)
+        d.batna_duration_months = int(float(batna_duration_months))
+        d.batna_p_success = p_success
+        d.batna_p_collection = p_collection
+    except ValueError:
+        rendered = _render_party_a_batna(
+            request, session,
+            error="Probabilities must be between 0 and 1. Other fields must be numbers.",
+            status=400,
+        )
+        _set_cookie_if_new(rendered, session, is_new)
+        return rendered
+    session.current_step = 7
+    redir = RedirectResponse(url="/step/7", status_code=303)
+    _set_cookie_if_new(redir, session, is_new)
+    return redir
