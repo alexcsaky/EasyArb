@@ -1,0 +1,52 @@
+import pytest
+
+from scenarios import sme_payment
+from src.personas import PersonaDefinition
+from src.principal import (
+    Principal,
+    QuestionIntent,
+    ScriptedBackend,
+    ScriptedReplies,
+)
+from src.utility import IssueDefinition
+
+
+def test_scenario_has_four_stated_issues():
+    assert isinstance(sme_payment.ISSUES, list)
+    names = [i.name for i in sme_payment.ISSUES]
+    assert names == ["payment_amount", "payment_timeline", "interest", "written_release"]
+    assert all(isinstance(i, IssueDefinition) for i in sme_payment.ISSUES)
+
+
+def test_scenario_personas_are_valid_pydantic():
+    assert isinstance(sme_payment.PERSONA_A, PersonaDefinition)
+    assert isinstance(sme_payment.PERSONA_B, PersonaDefinition)
+    assert sme_payment.PERSONA_A.party_name
+    assert sme_payment.PERSONA_B.party_name
+
+
+def test_scripted_replies_cover_core_intents():
+    must_have = {
+        QuestionIntent.ASK_DISPUTE_FACTS,
+        QuestionIntent.ASK_PREFERRED_PAYMENT,
+        QuestionIntent.ASK_WALKAWAY_PAYMENT,
+        QuestionIntent.ASK_BATNA_PARAMS,
+        QuestionIntent.RATIFY_PROPOSAL,
+    }
+    assert isinstance(sme_payment.SCRIPTED_REPLIES_A, ScriptedReplies)
+    assert must_have <= set(sme_payment.SCRIPTED_REPLIES_A.entries.keys())
+    assert must_have <= set(sme_payment.SCRIPTED_REPLIES_B.entries.keys())
+
+
+def test_scripted_backend_responds_to_all_core_intents():
+    for replies in (sme_payment.SCRIPTED_REPLIES_A, sme_payment.SCRIPTED_REPLIES_B):
+        principal = Principal(backend=ScriptedBackend(replies=replies))
+        for intent in [
+            QuestionIntent.ASK_DISPUTE_FACTS,
+            QuestionIntent.ASK_PREFERRED_PAYMENT,
+            QuestionIntent.ASK_WALKAWAY_PAYMENT,
+            QuestionIntent.RATIFY_PROPOSAL,
+        ]:
+            reply = principal.respond("q", intent)
+            assert isinstance(reply, str)
+            assert reply  # non-empty
