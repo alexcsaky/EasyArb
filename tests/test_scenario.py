@@ -80,3 +80,26 @@ def test_scripted_e2e_run_produces_settlement(tmp_path, monkeypatch):
     )
     assert "SETTLEMENT AGREEMENT" in settlement_md
     assert (tmp_path / "e2e-test" / "session.json").exists()
+
+
+def test_e2e_phase_3_happy_path_success(tmp_path, monkeypatch):
+    """Both scripted principals accept; runner produces Phase3Outcome with status=success."""
+    from src.runner import run_scripted_session_with_phase_3
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+
+    def fake_mediator():
+        m = MagicMock()
+        m.messages.create.return_value = MagicMock(content=[MagicMock(
+            text='{"settlement_summary":"ok","why_this":"ok","issue_rationales":[]}'
+        )])
+        return m
+
+    outcome = run_scripted_session_with_phase_3(
+        scenario_module_name="scenarios.sme_payment",
+        session_id="e2e-phase3",
+        base_dir=tmp_path,
+        mediator_anthropic_factory=fake_mediator,
+    )
+    assert outcome.status == "success"
+    assert outcome.final_proposal is not None

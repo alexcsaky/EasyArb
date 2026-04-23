@@ -131,6 +131,87 @@ def run_scripted_session(
     return _render_impasse_artefact(scenario)
 
 
+def run_scripted_session_with_phase_3(
+    scenario_module_name: str,
+    session_id: str,
+    base_dir: Path,
+    mediator_anthropic_factory: Callable,
+):
+    """Scripted E2E including full Phase 3 loop.
+
+    Returns a Phase3Outcome instead of a rendered string; the caller renders.
+    """
+    from src.mediator import Mediator, Phase3Outcome
+
+    scenario = importlib.import_module(scenario_module_name)
+    session = Session.create(session_id=session_id, scenario_name=scenario_module_name, base_dir=base_dir)
+
+    principals = {
+        Party.A: Principal(backend=ScriptedBackend(replies=scenario.SCRIPTED_REPLIES_A)),
+        Party.B: Principal(backend=ScriptedBackend(replies=scenario.SCRIPTED_REPLIES_B)),
+    }
+
+    u_a, batna_a = _build_utility_from_scripted(scenario, Party.A)
+    u_b, batna_b = _build_utility_from_scripted(scenario, Party.B)
+
+    delegate_a = Delegate(party=Party.A)
+    delegate_a.set_utility_json(u_a.model_dump())
+    delegate_a.set_batna_pence(batna_a)
+    delegate_a.mark_submitted()
+    submission_a = delegate_a.as_submission()
+
+    delegate_b = Delegate(party=Party.B)
+    delegate_b.set_utility_json(u_b.model_dump())
+    delegate_b.set_batna_pence(batna_b)
+    delegate_b.mark_submitted()
+    submission_b = delegate_b.as_submission()
+
+    assert submission_a and submission_b
+    session.record_submission(submission_a)
+    session.record_submission(submission_b)
+    session.set_phase(Phase.PHASE_1)
+
+    mediator = Mediator()
+    mediator.receive_submission(submission_a)
+    mediator.receive_submission(submission_b)
+
+    mediator_client = RoleClient(
+        role=Role.MEDIATOR,
+        anthropic=mediator_anthropic_factory(),
+        system_prompt_base="You are the mediator.",
+    )
+
+    def responses_for(proposal, party):
+        delegate = delegate_a if party is Party.A else delegate_b
+        return delegate.present_proposal(proposal, principals[party])
+
+    def rationale_gen(record):
+        return mediator.generate_rationale(
+            client=mediator_client,
+            decision_record=record,
+            private_numerics_pence=[],
+            private_strings=[],
+        )
+
+    def utility_updater(utility, _reason):
+        # MVP: rejection reason maps to a noop update. Parsing free-text
+        # rejections into utility deltas is a post-MVP follow-up.
+        return utility
+
+    outcome = mediator.run_phase_3(
+        response_collector=responses_for,
+        utility_updater=utility_updater,
+        rationale_generator=rationale_gen,
+    )
+
+    if outcome.status == "success":
+        session.set_phase(Phase.COMPLETE)
+    else:
+        session.set_phase(Phase.IMPASSE)
+
+    return outcome
+
+
 def _render_impasse_artefact(scenario) -> str:
     """Render the SPEC §11.2 impasse summary from persona BATNA drivers."""
     a = scenario.PERSONA_A
