@@ -10,6 +10,8 @@ import importlib
 from pathlib import Path
 from typing import Callable
 
+from pydantic import BaseModel, ConfigDict
+
 from src.clients import Role, RoleClient
 from src.delegate import Delegate, DelegateSubmission
 from src.mediator import Mediator
@@ -240,3 +242,35 @@ Both parties submitted preferences and BATNA estimates. The mediator enumerated 
 
 These estimates are the parties' own; they are offered without recommendation.
 """
+
+
+# ---------------------------------------------------------------------------
+# Web-layer contracts (used by web/routes/mediate.py -> run_web_session)
+# ---------------------------------------------------------------------------
+
+
+class WizardSubmission(BaseModel):
+    """Everything the web layer collects, rendered for the runner.
+
+    `dispute_context` shape: {
+        "party_a_name": str, "party_b_name": str,
+        "one_line_summary": str, "disputed_amount_pence": int,
+    }
+    `party_a` / `party_b` shapes: dump of web.state.PartyInputs.
+    """
+    model_config = ConfigDict(frozen=True)
+
+    dispute_context: dict
+    party_a: dict
+    party_b: dict
+
+
+class SettlementResult(BaseModel):
+    """Result of run_web_session. Exactly one of settlement_markdown or
+    impasse_artefact is populated, based on `status`."""
+    model_config = ConfigDict(frozen=True)
+
+    status: str                              # "success" | "impasse" | "stall"
+    settlement_markdown: str | None
+    impasse_artefact: str | None
+    decision_record_dump: dict | None
