@@ -12,3 +12,14 @@ def pence():
     def _convert(pounds: float | int | str | Decimal) -> int:
         return int(Decimal(str(pounds)) * 100)
     return _convert
+
+
+@pytest.fixture(autouse=True)
+def _reset_role_clients():
+    """Clear the module-level RoleClient cache between tests to avoid env-var bleed."""
+    try:
+        from src.clients import _RoleClients
+        _RoleClients.reset_cache()
+    except ImportError:
+        pass
+    yield
