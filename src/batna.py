@@ -12,7 +12,17 @@ interpret this appropriately (typically: any settlement is IR for this party).
 """
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+import json
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from src.clients import RoleClient
+
+
+MAX_ELICITATION_RETRIES = 3
+
+_BATNA_PROMPT_PATH = Path(__file__).parent.parent / "prompts" / "delegate_batna.md"
 
 
 class BatnaInputs(BaseModel):
@@ -50,3 +60,56 @@ def compute_batna(inputs: BatnaInputs) -> int:
         - inputs.monetised_time_costs_pence
         - inputs.monetised_non_financial_costs_pence
     )
+
+
+# ---------------------------------------------------------------------------
+# LLM-driven BATNA elicitation
+# ---------------------------------------------------------------------------
+
+
+def _load_prompt(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def elicit_batna(
+    client: RoleClient,
+    dispute_context: dict,
+    transcript: list[dict],
+) -> BatnaInputs:
+    """Drive an LLM-mediated BATNA elicitation and return validated BatnaInputs.
+
+    Retries up to MAX_ELICITATION_RETRIES on schema violations. Each retry
+    appends the assistant's prior reply AND a corrective user message so the
+    conversation alternates user/assistant as the Anthropic API requires.
+    """
+    prompt = _load_prompt(_BATNA_PROMPT_PATH)
+    filled = prompt.replace("{{dispute_context}}", json.dumps(dispute_context)) \
+                   .replace("{{conversation_so_far}}", json.dumps(transcript))
+    messages: list[dict] = [{"role": "user", "content": filled}]
+    last_error: Exception | None = None
+    for attempt in range(MAX_ELICITATION_RETRIES):
+        response = client.anthropic.messages.create(
+            model="claude-opus-4-7",
+            max_tokens=2048,
+            system=client.system_prompt_base,
+            messages=messages,
+            temperature=0.2,
+        )
+        text = response.content[0].text
+        # Always record the assistant turn so retries alternate user/assistant.
+        messages.append({"role": "assistant", "content": text})
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as e:
+            last_error = ValueError(f"LLM returned invalid JSON on attempt {attempt+1}: {e}")
+            messages.append({"role": "user", "content": "Your previous reply was not valid JSON. Return only the JSON object."})
+            continue
+        try:
+            return BatnaInputs(**{k: v for k, v in data.items() if k != "reasoning"})
+        except ValidationError as e:
+            last_error = e
+            messages.append({
+                "role": "user",
+                "content": f"Your JSON did not match the schema: {e}. Correct and return only the JSON."
+            })
+    raise ValueError(f"Did not produce a valid BATNA after {MAX_ELICITATION_RETRIES} attempts: {last_error}")
