@@ -355,8 +355,15 @@ def _wizard_party_to_utility_and_batna(
         payment_issue, timeline_issue, interest_issue, release_issue,
     ])
 
+    # BATNA uses the party's own preferred_payment_pence as the stake — for
+    # A (claimant) that's what they expect to recover; for B (defendant) it's
+    # what they expect to pay. Using the global disputed_amount for both
+    # over-inflates B's expected-recovery and hides otherwise-IR settlements
+    # (B would "expect" to keep A's full claim). This matches the scripted
+    # scenarios' semantics (see _build_utility_from_scripted).
+    party_stake = int(party_inputs.get("preferred_payment_pence") or da)
     batna_inputs = BatnaInputs(
-        disputed_amount_pence=da,
+        disputed_amount_pence=party_stake,
         p_success=float(party_inputs.get("batna_p_success") or 0.0),
         p_collection=float(party_inputs.get("batna_p_collection") or 0.0),
         escalation_costs_pence=int(party_inputs.get("batna_cost_pence") or 0),

@@ -1,0 +1,14 @@
+{% extends "layout.html" %}
+{% block title %}EasyArb — Mediating{% endblock %}
+{% block role_badge %}{% include "partials/role_badge.html" %}{% endblock %}
+{% block progress_bar %}{% include "partials/progress_bar.html" %}{% endblock %}
+{% block content %}
+  <div class="text-center py-16"
+       hx-get="/mediate/status/{{ session_id }}"
+       hx-trigger="load delay:2s, every 2s"
+       hx-swap="outerHTML">
+    <div class="inline-block h-10 w-10 animate-spin rounded-full border-4 border-stone-300 border-t-indigo-600 mb-4"></div>
+    <h1 class="text-xl font-semibold">Mediating…</h1>
+    <p class="text-stone-500 mt-2">This typically takes 30-60 seconds.</p>
+  </div>
+{% endblock %}
