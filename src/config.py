@@ -12,14 +12,13 @@ def load_env() -> None:
     """Auto-load a .env file from the current working directory, if present.
 
     Silent no-op if python-dotenv is not installed or no .env file exists.
-    Safe to call multiple times; python-dotenv handles idempotency.
+    Env vars already set in the shell take precedence over .env entries
+    (default dotenv behaviour — no override).
     """
     try:
         from dotenv import load_dotenv
     except ImportError:
         return
-
-    # Look for .env in the current working directory
     env_file = Path.cwd() / ".env"
     if env_file.is_file():
-        load_dotenv(env_file, override=True)
+        load_dotenv(env_file)
