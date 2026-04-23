@@ -19,6 +19,7 @@ from typing import Callable
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from src._parse import extract_json
 from src.clients import RoleClient
 from src.delegate import DelegateSubmission
 from src.issue_expansion import Candidate, generate_candidates
@@ -299,7 +300,7 @@ class Mediator:
             )
             text = response.content[0].text
             try:
-                data = json.loads(text)
+                data = extract_json(text)
                 rationale = Rationale(**data)
             except Exception as e:
                 last_error = e

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from src._parse import extract_json
 from src.clients import RoleClient
 
 
@@ -72,7 +73,7 @@ def generate_candidates(
     )
     text = response.content[0].text
     try:
-        data = json.loads(text)
+        data = extract_json(text)
     except json.JSONDecodeError as e:
         raise ValueError(f"Mediator expansion returned invalid JSON: {e}")
     raw = data.get("candidates", [])

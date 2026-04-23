@@ -17,6 +17,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from src._parse import extract_json
 from src.clients import RoleClient
 
 
@@ -98,10 +99,10 @@ def elicit_batna(
         # Always record the assistant turn so retries alternate user/assistant.
         messages.append({"role": "assistant", "content": text})
         try:
-            data = json.loads(text)
+            data = extract_json(text)
         except json.JSONDecodeError as e:
             last_error = ValueError(f"LLM returned invalid JSON on attempt {attempt+1}: {e}")
-            messages.append({"role": "user", "content": "Your previous reply was not valid JSON. Return only the JSON object."})
+            messages.append({"role": "user", "content": "Your previous reply was not valid JSON. Return only the JSON object, no prose, no code fences."})
             continue
         try:
             return BatnaInputs(**{k: v for k, v in data.items() if k != "reasoning"})

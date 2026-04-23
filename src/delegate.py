@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from src._parse import extract_json
 from src.clients import RoleClient
 from src.firewall import PrivateState
 from src.models import (
@@ -178,10 +179,10 @@ def elicit_preferences(
         text = response.content[0].text
         messages.append({"role": "assistant", "content": text})
         try:
-            data = json.loads(text)
+            data = extract_json(text)
         except json.JSONDecodeError as e:
             last_error = ValueError(f"invalid JSON: {e}")
-            messages.append({"role": "user", "content": "Return only a valid JSON object."})
+            messages.append({"role": "user", "content": "Return only a valid JSON object, no prose, no code fences."})
             continue
         try:
             return _utility_from_raw(data)
