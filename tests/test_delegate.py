@@ -43,3 +43,57 @@ def test_firewall_catches_simulated_leak():
     a._leaked = PrivateState(owner="B", payload={"utility": 999})
     with pytest.raises(FirewallViolation):
         assert_no_cross_access(a, b)
+
+
+# ---------------------------------------------------------------------------
+# Preference elicitation (LLM-driven)
+# ---------------------------------------------------------------------------
+import json
+from unittest.mock import MagicMock
+
+from src.clients import Role, RoleClient
+from src.delegate import elicit_preferences
+from src.models import IssueType
+from src.utility import UtilityFunction
+
+
+def _make_fake_client(reply: str) -> RoleClient:
+    fake_anthropic = MagicMock()
+    fake_anthropic.messages.create.return_value = MagicMock(content=[MagicMock(text=reply)])
+    return RoleClient(role=Role.DELEGATE_A, anthropic=fake_anthropic, system_prompt_base="x")
+
+
+def test_elicit_preferences_returns_validated_utility(pence):
+    reply = json.dumps({
+        "issues": [
+            {
+                "name": "payment_amount",
+                "type": "monetary_anchor",
+                "domain": ["0", "6000", "12000"],
+                "value_map": {"0": 0, "6000": pence(6000), "12000": pence(12000)},
+                "reservation_value_pence": pence(8500),
+            }
+        ]
+    })
+    client = _make_fake_client(reply)
+    issues_spec = [{"name": "payment_amount", "type": "monetary_anchor",
+                    "domain": ["0", "6000", "12000"]}]
+    result = elicit_preferences(client, issues_spec=issues_spec, transcript=[])
+    assert isinstance(result, UtilityFunction)
+    assert len(result.issues) == 1
+    assert result.issues[0].name == "payment_amount"
+    assert result.issues[0].type is IssueType.MONETARY_ANCHOR
+
+
+def test_elicit_preferences_retries_on_invalid_schema():
+    bad = '{"issues": "not-a-list"}'
+    good = json.dumps({"issues": []})
+    fake_anthropic = MagicMock()
+    fake_anthropic.messages.create.side_effect = [
+        MagicMock(content=[MagicMock(text=bad)]),
+        MagicMock(content=[MagicMock(text=good)]),
+    ]
+    client = RoleClient(role=Role.DELEGATE_A, anthropic=fake_anthropic, system_prompt_base="x")
+    result = elicit_preferences(client, issues_spec=[], transcript=[])
+    assert isinstance(result, UtilityFunction)
+    assert fake_anthropic.messages.create.call_count == 2

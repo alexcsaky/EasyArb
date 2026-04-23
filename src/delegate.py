@@ -12,12 +12,21 @@ elicitation helpers. The Delegate composes those results into PrivateState.
 """
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
+from src.clients import RoleClient
 from src.firewall import PrivateState
-from src.models import Party
+from src.models import IssueType, OutcomeValue, Party
+from src.utility import IssueDefinition, UtilityFunction, ValueMap
+
+
+MAX_ELICITATION_RETRIES = 3
+
+_ELICIT_PROMPT_PATH = Path(__file__).parent.parent / "prompts" / "delegate_elicit.md"
 
 
 SubmissionStatus = Literal["not_started", "in_progress", "submitted"]
@@ -77,3 +86,76 @@ class Delegate:
             utility_json=priv["utility_json"],
             batna_pence=priv["batna_pence"],
         )
+
+
+# ---------------------------------------------------------------------------
+# LLM-driven preference elicitation
+# ---------------------------------------------------------------------------
+
+
+def _load_prompt(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def elicit_preferences(
+    client: RoleClient,
+    issues_spec: list[dict],
+    transcript: list[dict],
+) -> UtilityFunction:
+    """Drive LLM preference elicitation; return a validated UtilityFunction.
+
+    Retries up to MAX_ELICITATION_RETRIES on schema violations. Each retry
+    appends the assistant's prior reply + a corrective user message so the
+    message list strictly alternates user/assistant (required by Anthropic API).
+    """
+    prompt = _load_prompt(_ELICIT_PROMPT_PATH)
+    filled = prompt.replace("{{issues_json}}", json.dumps(issues_spec)) \
+                   .replace("{{conversation_so_far}}", json.dumps(transcript))
+    messages: list[dict] = [{"role": "user", "content": filled}]
+    last_error: Exception | None = None
+    for attempt in range(MAX_ELICITATION_RETRIES):
+        response = client.anthropic.messages.create(
+            model="claude-opus-4-7",
+            max_tokens=4096,
+            system=client.system_prompt_base,
+            messages=messages,
+            temperature=0.2,
+        )
+        text = response.content[0].text
+        messages.append({"role": "assistant", "content": text})
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as e:
+            last_error = ValueError(f"invalid JSON: {e}")
+            messages.append({"role": "user", "content": "Return only a valid JSON object."})
+            continue
+        try:
+            return _utility_from_raw(data)
+        except (ValidationError, KeyError, ValueError) as e:
+            last_error = e
+            messages.append({
+                "role": "user",
+                "content": f"Schema error: {e}. Correct and return only the JSON."
+            })
+    raise ValueError(f"Did not produce a valid UtilityFunction after {MAX_ELICITATION_RETRIES} attempts: {last_error}")
+
+
+def _utility_from_raw(data: dict) -> UtilityFunction:
+    """Build a UtilityFunction from raw LLM JSON (validates types)."""
+    issues_raw = data.get("issues")
+    if not isinstance(issues_raw, list):
+        raise ValueError("'issues' must be a list")
+    issues: list[IssueDefinition] = []
+    for raw in issues_raw:
+        domain = [OutcomeValue.from_raw(v) for v in raw["domain"]]
+        vm = ValueMap(entries=raw["value_map"])
+        issues.append(
+            IssueDefinition(
+                name=raw["name"],
+                type=IssueType(raw["type"]),
+                domain=domain,
+                value_map=vm,
+                reservation_value_pence=int(raw["reservation_value_pence"]),
+            )
+        )
+    return UtilityFunction(issues=issues)
