@@ -86,3 +86,67 @@ def test_session_writes_log_events_for_material_transitions(tmp_path):
     # Privacy tags present on each.
     for line in lines:
         assert "_privacy" in line
+
+
+# ---------------------------------------------------------------------------
+# Stall handling
+# ---------------------------------------------------------------------------
+from datetime import datetime, timedelta
+
+from src.models import Party
+
+
+def test_session_issues_reminders_then_stalls(tmp_path):
+    s = Session.create(session_id="stall-test", scenario_name="sme_payment", base_dir=tmp_path)
+    start = datetime(2026, 4, 23, 9, 0, 0)
+    s.mark_response_received(Party.A, start)
+    s.mark_response_received(Party.B, start)
+
+    now = start + timedelta(hours=24)
+    s.tick(now, engaged_parties={Party.A})
+    assert s.reminders_sent[Party.B] == 1
+    assert s.phase is not Phase.STALLED
+
+    now = start + timedelta(hours=48)
+    s.tick(now, engaged_parties={Party.A})
+    assert s.reminders_sent[Party.B] == 2
+
+    now = start + timedelta(hours=72)
+    s.tick(now, engaged_parties={Party.A})
+    assert s.reminders_sent[Party.B] == 3
+    assert s.phase is Phase.STALLED
+
+
+def test_session_render_stall_artefact(tmp_path):
+    s = Session.create(session_id="stall-artefact", scenario_name="sme_payment", base_dir=tmp_path)
+    s.reminders_sent = {Party.A: 0, Party.B: 3}
+    s.phase = Phase.STALLED
+    artefact = s.render_stall_artefact(silent_party=Party.B, engaged_party=Party.A)
+    assert "STALLED" in artefact.upper()
+    assert "reminders" in artefact.lower()
+    assert "Party B" in artefact
+
+
+# ---------------------------------------------------------------------------
+# phase_advanced_on_resume (D5)
+# ---------------------------------------------------------------------------
+
+def test_session_advances_phase_on_resume_when_role_files_ahead(tmp_path):
+    """Both role files show submissions committed; session.json still ELICITATION → advance."""
+    session_dir = tmp_path / "advance-test"
+    session_dir.mkdir()
+    (session_dir / "delegate_a.json").write_text(json.dumps({
+        "submission": {"status": "submitted", "utility_json": {"issues": []}, "batna_pence": 0}
+    }))
+    (session_dir / "delegate_b.json").write_text(json.dumps({
+        "submission": {"status": "submitted", "utility_json": {"issues": []}, "batna_pence": 0}
+    }))
+    (session_dir / "session.json").write_text(json.dumps({
+        "session_id": "advance-test",
+        "scenario_name": "sme_payment",
+        "phase": Phase.ELICITATION.value,
+        "phase2_rounds_used": 0,
+        "rejections": {"A": 0, "B": 0},
+    }))
+    s = Session.load(session_id="advance-test", base_dir=tmp_path)
+    assert s.phase is Phase.PHASE_1

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,10 @@ class SessionCorrupt(Exception):
     """Session state on disk violates invariants."""
 
 
+REMINDER_INTERVAL_HOURS = 24
+STALL_THRESHOLD_REMINDERS = 3
+
+
 class Session:
     def __init__(self, session_id: str, scenario_name: str, base_dir: Path, phase: Phase):
         self.session_id = session_id
@@ -47,6 +52,8 @@ class Session:
         self.phase = phase
         self.phase2_rounds_used = 0
         self.rejections = {"A": 0, "B": 0}
+        self.last_response_at: dict[Party, datetime] = {}
+        self.reminders_sent: dict[Party, int] = {Party.A: 0, Party.B: 0}
 
     @property
     def dir(self) -> Path:
@@ -94,6 +101,31 @@ class Session:
         )
         s.phase2_rounds_used = data.get("phase2_rounds_used", 0)
         s.rejections = data.get("rejections", {"A": 0, "B": 0})
+        s.reminders_sent = {
+            Party(k): v for k, v in data.get("reminders_sent", {}).items()
+        }
+        for p in Party:
+            s.reminders_sent.setdefault(p, 0)
+        s.last_response_at = {
+            Party(k): datetime.fromisoformat(v)
+            for k, v in data.get("last_response_at", {}).items()
+        }
+
+        # D5 auto-advance: if both role files show submitted but session.json is still
+        # ELICITATION, advance forward. This is the normal crash-recovery case.
+        def _submitted(role_file: str) -> bool:
+            p = s.dir / role_file
+            if not p.exists():
+                return False
+            try:
+                fdata = json.loads(p.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                return False
+            return fdata.get("submission", {}).get("status") == "submitted"
+
+        if s.phase is Phase.ELICITATION and _submitted("delegate_a.json") and _submitted("delegate_b.json"):
+            s.phase = Phase.PHASE_1
+            s._persist_session_json()
 
         # Verify role files are consistent with claimed phase.
         if s.phase in (Phase.PHASE_1, Phase.PHASE_2, Phase.PHASE_3):
@@ -144,6 +176,10 @@ class Session:
             "phase": self.phase.value,
             "phase2_rounds_used": self.phase2_rounds_used,
             "rejections": self.rejections,
+            "reminders_sent": {p.value: v for p, v in self.reminders_sent.items()},
+            "last_response_at": {
+                p.value: when.isoformat() for p, when in self.last_response_at.items()
+            },
         }
         self._atomic_write_json(self.dir / "session.json", payload)
 
@@ -156,3 +192,45 @@ class Session:
             {"from": prior.value, "to": phase.value},
             {"from": PrivacyTag.PUBLIC, "to": PrivacyTag.PUBLIC},
         )
+
+    # -----------------------------------------------------------------------
+    # Stall handling (SPEC §11.3)
+    # -----------------------------------------------------------------------
+
+    def mark_response_received(self, party: Party, when: datetime) -> None:
+        self.last_response_at[party] = when
+        self.reminders_sent[party] = 0
+
+    def tick(self, now: datetime, engaged_parties: set[Party]) -> None:
+        """Advance the stall clock. Parties in `engaged_parties` are considered live."""
+        for party in (Party.A, Party.B):
+            if party in engaged_parties:
+                continue
+            last = self.last_response_at.get(party)
+            if last is None:
+                continue
+            elapsed = now - last
+            expected_reminders = int(elapsed / timedelta(hours=REMINDER_INTERVAL_HOURS))
+            if expected_reminders > self.reminders_sent[party]:
+                self.reminders_sent[party] = expected_reminders
+                if self.reminders_sent[party] >= STALL_THRESHOLD_REMINDERS:
+                    self.phase = Phase.STALLED
+        self._persist_session_json()
+
+    def render_stall_artefact(self, silent_party: Party, engaged_party: Party) -> str:
+        return f"""# SESSION STALLED
+
+Party {silent_party.value} has not responded within the session's time bounds.
+Reminders sent: {self.reminders_sent[silent_party]} (threshold: {STALL_THRESHOLD_REMINDERS}).
+
+## What was completed
+- Elicitation status: see `delegate_{engaged_party.value.lower()}.json`
+- Current phase when stalled: {self.phase.value}
+
+## Suggestions for Party {engaged_party.value}
+- Wait: the other party may still respond.
+- Nudge through your own channels: reach out directly.
+- Treat as walk-away: proceed with your BATNA.
+
+No pressure to retry — this is a state summary, not a recommendation.
+"""
