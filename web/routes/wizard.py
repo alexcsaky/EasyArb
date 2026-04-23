@@ -1,7 +1,7 @@
 """Wizard route handlers: screens 1-13, autofill endpoints, seal endpoint."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Form, Request, Response
+from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import ValidationError as _ValidationError
 
@@ -9,7 +9,6 @@ from web.state import (
     DisputeContext,
     WizardSession,
     get_or_create,
-    new_session_id,
 )
 
 router = APIRouter()
@@ -127,5 +126,146 @@ async def step_2_post(
     session.dispute_context = ctx
     session.current_step = 3
     redir = RedirectResponse(url="/step/3", status_code=303)
+    _set_cookie_if_new(redir, session, is_new)
+    return redir
+
+
+# ---------------------------------------------------------------------------
+# Screen 3 — Party A intro (role switch into Party A)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/step/3", response_class=HTMLResponse)
+async def step_3_get(request: Request):
+    session, is_new = _session_from_request(request)
+    if session.active_role == "party_b" or session.active_role == "sealed":
+        return RedirectResponse(url="/step/9", status_code=303)
+    session.active_role = "party_a"
+    templates = request.app.state.templates
+    rendered = templates.TemplateResponse(
+        request,
+        "step_03_party_a_intro.html",
+        {
+            "current_step": 3,
+            "total_steps": 14,
+            "active_role": session.active_role,
+        },
+    )
+    _set_cookie_if_new(rendered, session, is_new)
+    return rendered
+
+
+@router.post("/step/3/advance")
+async def step_3_advance(request: Request):
+    session, is_new = _session_from_request(request)
+    session.active_role = "party_a"
+    session.current_step = 4
+    redir = RedirectResponse(url="/step/4", status_code=303)
+    _set_cookie_if_new(redir, session, is_new)
+    return redir
+
+
+# ---------------------------------------------------------------------------
+# Screen 4 — Party A payment preferences
+# ---------------------------------------------------------------------------
+
+
+def _render_party_a_payment(request: Request, session: WizardSession, error: str | None = None, status: int = 200):
+    templates = request.app.state.templates
+    return templates.TemplateResponse(
+        request,
+        "step_04_party_a_payment.html",
+        {
+            "current_step": 4,
+            "total_steps": 14,
+            "active_role": session.active_role,
+            "draft": session.party_a_draft,
+            "error": error,
+        },
+        status_code=status,
+    )
+
+
+@router.get("/step/4", response_class=HTMLResponse)
+async def step_4_get(request: Request):
+    session, is_new = _session_from_request(request)
+    if session.active_role in ("party_b", "sealed"):
+        return RedirectResponse(url="/step/9", status_code=303)
+    rendered = _render_party_a_payment(request, session)
+    _set_cookie_if_new(rendered, session, is_new)
+    return rendered
+
+
+@router.post("/step/4")
+async def step_4_post(
+    request: Request,
+    preferred_payment_pounds: str = Form(...),
+    walkaway_payment_pounds: str = Form(...),
+    payment_rationale: str = Form(""),
+):
+    session, is_new = _session_from_request(request)
+    try:
+        session.party_a_draft.preferred_payment_pence = int(float(preferred_payment_pounds) * 100)
+        session.party_a_draft.walkaway_payment_pence = int(float(walkaway_payment_pounds) * 100)
+        session.party_a_draft.payment_rationale = payment_rationale.strip() or None
+    except ValueError:
+        rendered = _render_party_a_payment(request, session, error="Amounts must be numbers.", status=400)
+        _set_cookie_if_new(rendered, session, is_new)
+        return rendered
+    session.current_step = 5
+    redir = RedirectResponse(url="/step/5", status_code=303)
+    _set_cookie_if_new(redir, session, is_new)
+    return redir
+
+
+# ---------------------------------------------------------------------------
+# Screen 5 — Party A other issues (timeline / interest / written release)
+# ---------------------------------------------------------------------------
+
+
+def _render_party_a_other(request: Request, session: WizardSession):
+    templates = request.app.state.templates
+    return templates.TemplateResponse(
+        request,
+        "step_05_party_a_other_issues.html",
+        {
+            "current_step": 5,
+            "total_steps": 14,
+            "active_role": session.active_role,
+            "draft": session.party_a_draft,
+        },
+    )
+
+
+@router.get("/step/5", response_class=HTMLResponse)
+async def step_5_get(request: Request):
+    session, is_new = _session_from_request(request)
+    if session.active_role in ("party_b", "sealed"):
+        return RedirectResponse(url="/step/9", status_code=303)
+    rendered = _render_party_a_other(request, session)
+    _set_cookie_if_new(rendered, session, is_new)
+    return rendered
+
+
+@router.post("/step/5")
+async def step_5_post(
+    request: Request,
+    timeline_preference: str = Form(...),
+    interest_preference: str = Form(...),
+    written_release_preference: str = Form(...),
+    worth_timeline_pounds: str = Form("0"),
+    worth_interest_pounds: str = Form("0"),
+    worth_release_pounds: str = Form("0"),
+):
+    session, is_new = _session_from_request(request)
+    d = session.party_a_draft
+    d.timeline_preference = timeline_preference
+    d.interest_preference = interest_preference
+    d.written_release_preference = written_release_preference
+    d.worth_timeline_pence = int(float(worth_timeline_pounds) * 100)
+    d.worth_interest_pence = int(float(worth_interest_pounds) * 100)
+    d.worth_release_pence = int(float(worth_release_pounds) * 100)
+    session.current_step = 6
+    redir = RedirectResponse(url="/step/6", status_code=303)
     _set_cookie_if_new(redir, session, is_new)
     return redir
