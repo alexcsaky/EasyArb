@@ -408,3 +408,82 @@ async def autofill_party_a(request: Request):
     redir = RedirectResponse(url="/step/4", status_code=303)
     _set_cookie_if_new(redir, session, is_new)
     return redir
+
+
+# ---------------------------------------------------------------------------
+# Screen 9 — firewall transition (seal + idempotent GET + advance)
+# ---------------------------------------------------------------------------
+
+
+@router.post("/step/9/seal")
+async def step_9_seal(request: Request):
+    session, is_new = _session_from_request(request)
+    # Copy draft → sealed, clear draft, transition role.
+    session.sealed_party_a = session.party_a_draft.model_copy()
+    session.party_a_draft = PartyInputs()
+    session.active_role = "party_b"
+    session.current_step = 10
+    redir = RedirectResponse(url="/step/10", status_code=303)
+    _set_cookie_if_new(redir, session, is_new)
+    return redir
+
+
+@router.get("/step/9", response_class=HTMLResponse)
+async def step_9_get(request: Request):
+    session, is_new = _session_from_request(request)
+    templates = request.app.state.templates
+    rendered = templates.TemplateResponse(
+        request,
+        "step_09_firewall_transition.html",
+        {
+            "current_step": 9, "total_steps": 14,
+            "active_role": session.active_role,
+        },
+    )
+    _set_cookie_if_new(rendered, session, is_new)
+    return rendered
+
+
+@router.post("/step/9/advance")
+async def step_9_advance(request: Request):
+    session, is_new = _session_from_request(request)
+    session.current_step = 10
+    redir = RedirectResponse(url="/step/10", status_code=303)
+    _set_cookie_if_new(redir, session, is_new)
+    return redir
+
+
+# ---------------------------------------------------------------------------
+# Screen 10 — Party B intro (after seal)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/step/10", response_class=HTMLResponse)
+async def step_10_get(request: Request):
+    session, is_new = _session_from_request(request)
+    if session.active_role not in ("party_b", "sealed"):
+        redir = RedirectResponse(url=f"/step/{session.current_step}", status_code=303)
+        _set_cookie_if_new(redir, session, is_new)
+        return redir
+    # Template intentionally renders no sealed_party_a data — firewall test
+    # asserts this at commit level, not just at design intent.
+    templates = request.app.state.templates
+    rendered = templates.TemplateResponse(
+        request,
+        "step_10_party_b_intro.html",
+        {
+            "current_step": 10, "total_steps": 14,
+            "active_role": session.active_role,
+        },
+    )
+    _set_cookie_if_new(rendered, session, is_new)
+    return rendered
+
+
+@router.post("/step/10/advance")
+async def step_10_advance(request: Request):
+    session, is_new = _session_from_request(request)
+    session.current_step = 11
+    redir = RedirectResponse(url="/step/11", status_code=303)
+    _set_cookie_if_new(redir, session, is_new)
+    return redir

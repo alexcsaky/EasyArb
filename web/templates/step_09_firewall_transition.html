@@ -1,0 +1,12 @@
+{% extends "layout.html" %}
+{% block title %}EasyArb — Party A sealed{% endblock %}
+{% block role_badge %}{% include "partials/role_badge.html" %}{% endblock %}
+{% block progress_bar %}{% include "partials/progress_bar.html" %}{% endblock %}
+{% block content %}
+  {% include "partials/firewall_card.html" %}
+  <form method="post" action="/step/9/advance" class="mt-6 flex justify-center">
+    <button type="submit" class="rounded-md bg-sky-600 text-white px-4 py-2 font-medium hover:bg-sky-700">
+      Continue as Party B
+    </button>
+  </form>
+{% endblock %}
