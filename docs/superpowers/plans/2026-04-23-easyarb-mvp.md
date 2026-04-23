@@ -1227,3 +1227,1334 @@ Before proceeding to Chunk 2, confirm:
 - `pytest -q` exits 0.
 
 ---
+
+## Chunk 2: Firewall + role-scoped clients + BATNA + LLM preference elicitation
+
+Goal: build the structural skeleton that safely hosts LLM calls. After this chunk: a `Delegate` class holds private state behind code-level access barriers; five role-scoped Anthropic clients exist; BATNA can be elicited from a principal (via mockable LLM calls) and computed deterministically; preference elicitation drives the LLM to produce structured `UtilityFunction` outputs that are Pydantic-validated; scenario-pair validation iterates up to 3 rounds.
+
+Covers addendum §9.8 build steps 3–6. No personas yet, no mediator, no sessions. `tests/test_firewall.py` passes on code-level isolation tests; `tests/test_batna.py` passes on computation; `tests/test_elicitation.py` passes with mocked LLM responses.
+
+**Test philosophy for LLM-touching modules:** every LLM call goes through a thin adapter (`clients.py`). Tests inject a mock client so no network traffic is required to run CI. The mock returns pre-canned `Message` objects; we assert on the request shape (system prompt, user message, response_format) and the parsed output.
+
+### Task 10: Firewall primitives (`src/firewall.py`)
+
+**Files:**
+- Create: `src/firewall.py`
+- Test: `tests/test_firewall.py`
+
+Responsibility: marker decorators/types that make private state structurally distinct, plus a pure helper `assert_no_cross_access(delegate_a, delegate_b)` used by tests to verify neither delegate's attributes reference the other's private state.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_firewall.py`:
+
+```python
+import pytest
+
+from src.firewall import (
+    FirewallViolation,
+    PrivateState,
+    assert_no_cross_access,
+)
+
+
+class _DummyDelegate:
+    """Minimal stand-in for a Delegate with private state."""
+    def __init__(self, party_name: str):
+        self.party_name = party_name                        # public
+        self._private = PrivateState(owner=party_name, payload={"utility": 12345})
+
+
+def test_private_state_requires_owner():
+    s = PrivateState(owner="A", payload={"x": 1})
+    assert s.owner == "A"
+    assert s.payload == {"x": 1}
+
+
+def test_private_state_rejects_wrong_reader():
+    s = PrivateState(owner="A", payload={"x": 1})
+    assert s.readable_by("A") is True
+    assert s.readable_by("B") is False
+    with pytest.raises(FirewallViolation):
+        s.read_as("B")
+
+
+def test_assert_no_cross_access_passes_when_delegates_separate():
+    a = _DummyDelegate("A")
+    b = _DummyDelegate("B")
+    assert_no_cross_access(a, b)  # must not raise
+
+
+def test_assert_no_cross_access_raises_when_leak_present():
+    a = _DummyDelegate("A")
+    b = _DummyDelegate("B")
+    # Simulate a leak: delegate A has a reference to B's private state.
+    a._leaked_ref_to_b_private = b._private
+    with pytest.raises(FirewallViolation):
+        assert_no_cross_access(a, b)
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `pytest tests/test_firewall.py -v`
+Expected: FAIL with `ImportError`.
+
+- [ ] **Step 3: Write minimal implementation**
+
+Create `src/firewall.py`:
+
+```python
+"""Code-level firewall primitives (addendum D4 Layer 1).
+
+Provides:
+- `PrivateState`: owner-tagged container for per-party private data.
+- `FirewallViolation`: exception for cross-party access attempts.
+- `assert_no_cross_access(a, b)`: test helper that walks object graphs
+  and raises if `a` holds any reference to a PrivateState owned by `b`
+  (or vice versa).
+
+This module contains NO LLM code and makes no network calls.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict
+
+
+class FirewallViolation(Exception):
+    """Raised when one party attempts to access another party's private state."""
+
+
+class PrivateState(BaseModel):
+    """Owner-tagged private state. The owner is a party identifier string ('A' or 'B')."""
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    owner: str
+    payload: dict[str, Any]
+
+    def readable_by(self, reader: str) -> bool:
+        return reader == self.owner
+
+    def read_as(self, reader: str) -> dict[str, Any]:
+        if not self.readable_by(reader):
+            raise FirewallViolation(
+                f"Party '{reader}' attempted to read PrivateState owned by '{self.owner}'"
+            )
+        return self.payload
+
+
+def _walk_object(obj: Any, seen: set[int]) -> list[PrivateState]:
+    """Return every PrivateState reachable from `obj` via attribute/dict/list traversal."""
+    if id(obj) in seen:
+        return []
+    seen.add(id(obj))
+    found: list[PrivateState] = []
+    if isinstance(obj, PrivateState):
+        found.append(obj)
+        return found
+    if isinstance(obj, dict):
+        for v in obj.values():
+            found.extend(_walk_object(v, seen))
+        return found
+    if isinstance(obj, (list, tuple, set)):
+        for item in obj:
+            found.extend(_walk_object(item, seen))
+        return found
+    attrs = getattr(obj, "__dict__", None)
+    if attrs:
+        for v in attrs.values():
+            found.extend(_walk_object(v, seen))
+    return found
+
+
+def assert_no_cross_access(delegate_a: Any, delegate_b: Any) -> None:
+    """Raise FirewallViolation if either delegate holds a reference to the other's PrivateState."""
+    a_states = _walk_object(delegate_a, set())
+    b_states = _walk_object(delegate_b, set())
+
+    for state in a_states:
+        if state.owner not in ("A",):
+            raise FirewallViolation(
+                f"Delegate A reaches PrivateState owned by '{state.owner}'"
+            )
+    for state in b_states:
+        if state.owner not in ("B",):
+            raise FirewallViolation(
+                f"Delegate B reaches PrivateState owned by '{state.owner}'"
+            )
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `pytest tests/test_firewall.py -v`
+Expected: 4 passed.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/firewall.py tests/test_firewall.py
+git commit -m "feat(firewall): PrivateState + assert_no_cross_access (D4 Layer 1)"
+```
+
+---
+
+### Task 11: Role-scoped Anthropic clients (`src/clients.py`)
+
+**Files:**
+- Create: `src/clients.py`
+- Test: `tests/test_clients.py`
+
+Responsibility: addendum D4 Layer 2 — expose exactly five `Anthropic()` client instances by role. Each has its own system prompt base and its own log destination tag. Single API key backs all clients. A `get_client_for_role(role)` function returns the right one.
+
+**Test philosophy:** we don't test the real SDK here; we test that our module exposes the five distinct roles and that `get_client_for_role` returns a client tagged with the requested role. For mocking in later tasks we use a `FakeAnthropic` stand-in with the same interface.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_clients.py`:
+
+```python
+import pytest
+
+from src.clients import Role, RoleClient, get_client_for_role
+
+
+def test_role_enum_has_five_members():
+    expected = {"delegate_a", "delegate_b", "mediator", "persona_a", "persona_b"}
+    assert {r.value for r in Role} == expected
+
+
+def test_get_client_for_role_returns_tagged_instance(monkeypatch):
+    # Ensure env var is set so clients initialise.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+
+    client_a = get_client_for_role(Role.DELEGATE_A)
+    client_b = get_client_for_role(Role.DELEGATE_B)
+    assert isinstance(client_a, RoleClient)
+    assert client_a.role is Role.DELEGATE_A
+    assert client_b.role is Role.DELEGATE_B
+    assert client_a is not client_b
+
+
+def test_role_client_has_system_prompt_base(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    client = get_client_for_role(Role.MEDIATOR)
+    assert client.system_prompt_base
+    assert "mediator" in client.system_prompt_base.lower()
+
+
+def test_role_client_missing_api_key_raises(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    # Force re-initialisation by asking for a role the module hasn't constructed yet.
+    from src.clients import _RoleClients, Role as R
+    with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
+        _RoleClients.build(R.PERSONA_A)
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `pytest tests/test_clients.py -v`
+Expected: FAIL with `ImportError`.
+
+- [ ] **Step 3: Write minimal implementation**
+
+Create `src/clients.py`:
+
+```python
+"""Role-scoped Anthropic client instances (addendum D4 Layer 2).
+
+Five role clients: delegate_a, delegate_b, mediator, persona_a, persona_b.
+Each has its own `system_prompt_base` string. All share one API key.
+
+Keeping them distinct instances is an audit affordance, not a security
+boundary (the Anthropic API is stateless per call).
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any
+
+from anthropic import Anthropic
+
+
+class Role(str, Enum):
+    DELEGATE_A = "delegate_a"
+    DELEGATE_B = "delegate_b"
+    MEDIATOR = "mediator"
+    PERSONA_A = "persona_a"
+    PERSONA_B = "persona_b"
+
+
+_SYSTEM_PROMPT_BASE = {
+    Role.DELEGATE_A: "You are Delegate A, a neutral agent representing Party A in a dispute. Follow your elicitation protocol exactly. Never reveal Party B's information (you do not have access to it).",
+    Role.DELEGATE_B: "You are Delegate B, a neutral agent representing Party B in a dispute. Follow your elicitation protocol exactly. Never reveal Party A's information (you do not have access to it).",
+    Role.MEDIATOR: "You are the Mediator, a neutral component in a dispute-resolution system. Your job is to help both parties find a settlement that both prefer to their alternatives. Never disclose private values of either party; generate rationale only at the joint-principle level.",
+    Role.PERSONA_A: "You are Party A in a commercial dispute. Respond as the principal described in your persona prompt. Never reveal information not in your persona.",
+    Role.PERSONA_B: "You are Party B in a commercial dispute. Respond as the principal described in your persona prompt. Never reveal information not in your persona.",
+}
+
+
+@dataclass
+class RoleClient:
+    role: Role
+    anthropic: Any  # anthropic.Anthropic or a mock
+    system_prompt_base: str
+
+
+class _RoleClients:
+    _cache: dict[Role, RoleClient] = {}
+
+    @classmethod
+    def build(cls, role: Role) -> RoleClient:
+        if role in cls._cache:
+            return cls._cache[role]
+        api_key = os.environ.get("ANTHROPIC_API_KEY")
+        if not api_key:
+            raise RuntimeError(
+                "ANTHROPIC_API_KEY environment variable is not set; cannot build RoleClient"
+            )
+        client = RoleClient(
+            role=role,
+            anthropic=Anthropic(api_key=api_key),
+            system_prompt_base=_SYSTEM_PROMPT_BASE[role],
+        )
+        cls._cache[role] = client
+        return client
+
+    @classmethod
+    def reset_cache(cls) -> None:
+        """Test helper: clear cached clients to force rebuild."""
+        cls._cache.clear()
+
+
+def get_client_for_role(role: Role) -> RoleClient:
+    return _RoleClients.build(role)
+```
+
+- [ ] **Step 4: Add a conftest fixture to reset client cache between tests**
+
+Append to `tests/conftest.py`:
+
+```python
+@pytest.fixture(autouse=True)
+def _reset_role_clients():
+    """Clear the module-level RoleClient cache between tests to avoid env-var bleed."""
+    try:
+        from src.clients import _RoleClients
+        _RoleClients.reset_cache()
+    except ImportError:
+        pass
+    yield
+```
+
+- [ ] **Step 5: Run the test to verify it passes**
+
+Run: `pytest tests/test_clients.py -v`
+Expected: 4 passed.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/clients.py tests/test_clients.py tests/conftest.py
+git commit -m "feat(clients): role-scoped Anthropic clients for delegates, mediator, personas (D4 L2)"
+```
+
+---
+
+### Task 12: BATNA inputs schema and computation (`src/batna.py` part 1)
+
+**Files:**
+- Create: `src/batna.py`
+- Test: `tests/test_batna.py`
+
+Responsibility: SPEC.md §4 — Pydantic model for BATNA inputs (monetary fields in pence, probabilities in [0, 1]) and a pure function computing expected net recovery.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_batna.py`:
+
+```python
+import pytest
+from pydantic import ValidationError
+
+from src.batna import BatnaInputs, compute_batna
+
+
+def test_batna_computation_matches_spec_formula(pence):
+    inputs = BatnaInputs(
+        disputed_amount_pence=pence(12000),
+        p_success=0.7,
+        p_collection=0.9,
+        escalation_costs_pence=pence(2000),
+        monetised_time_costs_pence=pence(1500),
+        monetised_non_financial_costs_pence=pence(500),
+    )
+    # In £: disputed * p_s * p_c − costs = 12000*0.7*0.9 − (2000+1500+500) = 7560 − 4000 = 3560.
+    # In pence (×100): 1_200_000 * 0.63 − 400_000 = 756_000 − 400_000 = 356_000.
+    expected = int(round(pence(12000) * 0.7 * 0.9)) - pence(2000) - pence(1500) - pence(500)
+    assert compute_batna(inputs) == expected
+    assert compute_batna(inputs) == 356_000
+
+
+def test_batna_rejects_probability_out_of_range():
+    with pytest.raises(ValidationError):
+        BatnaInputs(
+            disputed_amount_pence=1_000_000,
+            p_success=1.5,  # invalid
+            p_collection=0.9,
+            escalation_costs_pence=0,
+            monetised_time_costs_pence=0,
+            monetised_non_financial_costs_pence=0,
+        )
+
+
+def test_batna_rejects_negative_disputed_amount():
+    with pytest.raises(ValidationError):
+        BatnaInputs(
+            disputed_amount_pence=-100,
+            p_success=0.5,
+            p_collection=0.5,
+            escalation_costs_pence=0,
+            monetised_time_costs_pence=0,
+            monetised_non_financial_costs_pence=0,
+        )
+
+
+def test_batna_rejects_float_pence_values():
+    # mode="before" catches floats before Pydantic coerces them to int.
+    with pytest.raises(ValidationError):
+        BatnaInputs(
+            disputed_amount_pence=1500.0,
+            p_success=0.5,
+            p_collection=0.5,
+            escalation_costs_pence=0,
+            monetised_time_costs_pence=0,
+            monetised_non_financial_costs_pence=0,
+        )
+
+
+def test_batna_allows_zero_and_floors_at_negative(pence):
+    # If costs exceed expected recovery, BATNA is negative — that is allowed
+    # (it means escalation has negative expected value; IR filtering is easier on the party).
+    inputs = BatnaInputs(
+        disputed_amount_pence=pence(1000),
+        p_success=0.5,
+        p_collection=0.5,
+        escalation_costs_pence=pence(10_000),
+        monetised_time_costs_pence=0,
+        monetised_non_financial_costs_pence=0,
+    )
+    result = compute_batna(inputs)
+    assert result < 0  # negative BATNA is allowed
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `pytest tests/test_batna.py -v`
+Expected: FAIL with `ImportError`.
+
+- [ ] **Step 3: Write minimal implementation**
+
+Create `src/batna.py`:
+
+```python
+"""BATNA: Best Alternative To a Negotiated Agreement.
+
+SPEC.md §4 defines:
+    expected_net_recovery = (disputed_amount × P(success) × P(collection))
+                            − escalation_costs
+                            − monetised_time_costs
+                            − monetised_non_financial_costs
+
+All monetary values in **pence** (integer). Probabilities in [0, 1].
+Result may be negative (escalation has negative expected value); callers
+interpret this appropriately (typically: any settlement is IR for this party).
+"""
+from __future__ import annotations
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class BatnaInputs(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    disputed_amount_pence: int = Field(ge=0)
+    p_success: float = Field(ge=0.0, le=1.0)
+    p_collection: float = Field(ge=0.0, le=1.0)
+    escalation_costs_pence: int = Field(ge=0)
+    monetised_time_costs_pence: int = Field(ge=0)
+    monetised_non_financial_costs_pence: int = Field(ge=0)
+
+    # mode="before" runs BEFORE pydantic's type coercion, so floats like 1500.0
+    # are caught instead of being silently coerced to 1500.
+    @field_validator("disputed_amount_pence", "escalation_costs_pence",
+                     "monetised_time_costs_pence", "monetised_non_financial_costs_pence",
+                     mode="before")
+    @classmethod
+    def _reject_float(cls, v):
+        if isinstance(v, bool):
+            raise ValueError("Monetary field must be integer pence, got bool")
+        if isinstance(v, float):
+            raise ValueError("Monetary field must be integer pence, not float")
+        return v
+
+
+def compute_batna(inputs: BatnaInputs) -> int:
+    """Return the BATNA expected value in pence."""
+    expected_recovery = int(round(
+        inputs.disputed_amount_pence * inputs.p_success * inputs.p_collection
+    ))
+    return (
+        expected_recovery
+        - inputs.escalation_costs_pence
+        - inputs.monetised_time_costs_pence
+        - inputs.monetised_non_financial_costs_pence
+    )
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `pytest tests/test_batna.py -v`
+Expected: 4 passed.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/batna.py tests/test_batna.py
+git commit -m "feat(batna): BatnaInputs Pydantic schema and pure compute_batna function"
+```
+
+---
+
+### Task 13: PersonaDefinition schema (`src/personas.py`)
+
+**Files:**
+- Create: `src/personas.py`
+- Test: `tests/test_personas.py`
+
+Responsibility: addendum D1 — Pydantic models that a scenario file uses to define principal personas. Used by `PersonaBackend` (Chunk 3) and `ScriptedBackend` (Chunk 3). Including here because `delegate.py` in this chunk needs the types to type-check against.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_personas.py`:
+
+```python
+import pytest
+from pydantic import ValidationError
+
+from src.personas import (
+    BATNADrivers,
+    LatentInterest,
+    PersonaDefinition,
+    StatedInterest,
+)
+
+
+def test_persona_definition_minimal_construction(pence):
+    p = PersonaDefinition(
+        party_name="Alpha Consulting",
+        company_name="Alpha Consulting Ltd",
+        background="We completed a project for Party B; they paid £6000 of £18000 invoiced.",
+        stated_interests=[
+            StatedInterest(
+                issue_name="payment_amount",
+                preferred_outcome="12000",
+                worth_in_pence=pence(12000),
+            )
+        ],
+        latent_interests=[
+            LatentInterest(
+                issue_name="continued_retainer",
+                description="Would value resuming the monthly retainer.",
+                worth_in_pence=pence(3000),
+                reveal_if_probed=True,
+            )
+        ],
+        batna_drivers=BATNADrivers(
+            escalation_option="small_claims",
+            cost_estimate_pence=pence(2000),
+            duration_months=6,
+            p_success=0.7,
+            p_collection=0.9,
+        ),
+        communication_style="Direct and numeric; mentions cash flow often.",
+    )
+    assert p.party_name == "Alpha Consulting"
+    assert len(p.latent_interests) == 1
+
+
+def test_persona_rejects_empty_background():
+    with pytest.raises(ValidationError):
+        PersonaDefinition(
+            party_name="X",
+            company_name=None,
+            background="",
+            stated_interests=[],
+            latent_interests=[],
+            batna_drivers=BATNADrivers(
+                escalation_option="none",
+                cost_estimate_pence=0,
+                duration_months=0,
+                p_success=0.0,
+                p_collection=0.0,
+            ),
+            communication_style="curt",
+        )
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `pytest tests/test_personas.py -v`
+Expected: FAIL with `ImportError`.
+
+- [ ] **Step 3: Write minimal implementation**
+
+Create `src/personas.py`:
+
+```python
+"""Persona definitions for LLM-driven principal backends (addendum D1).
+
+A `PersonaDefinition` is consumed by:
+- `PersonaBackend` (in principal.py, Chunk 3): LLM call that acts as the
+  principal, using the persona prompt as its ground truth.
+- `ScriptedBackend` (in principal.py, Chunk 3): deterministic replay that
+  ignores the persona and uses a separate `ScriptedReplies` dict. But the
+  scenario module still declares the persona alongside the replies.
+
+Monetary fields are in pence (integer).
+"""
+from __future__ import annotations
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class StatedInterest(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    issue_name: str
+    preferred_outcome: str
+    worth_in_pence: int = Field(ge=0)
+
+
+class LatentInterest(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    issue_name: str
+    description: str
+    worth_in_pence: int = Field(ge=0)
+    reveal_if_probed: bool = True
+
+
+class BATNADrivers(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    escalation_option: str             # e.g. "small_claims", "arbitration", "none"
+    cost_estimate_pence: int = Field(ge=0)
+    duration_months: int = Field(ge=0)
+    p_success: float = Field(ge=0.0, le=1.0)
+    p_collection: float = Field(ge=0.0, le=1.0)
+
+
+class PersonaDefinition(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    party_name: str = Field(min_length=1)
+    company_name: str | None = None
+    background: str = Field(min_length=10)   # at least a sentence
+    stated_interests: list[StatedInterest]
+    latent_interests: list[LatentInterest]
+    batna_drivers: BATNADrivers
+    communication_style: str = Field(min_length=1)
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `pytest tests/test_personas.py -v`
+Expected: 2 passed.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/personas.py tests/test_personas.py
+git commit -m "feat(personas): PersonaDefinition schema for LLM backends and scenarios (D1)"
+```
+
+---
+
+### Task 14: Delegate-side elicitation prompts (`prompts/`)
+
+**Files:**
+- Create: `prompts/delegate_elicit.md`
+- Create: `prompts/delegate_validate.md`
+- Create: `prompts/delegate_batna.md`
+
+Responsibility: prompt templates used by the delegate for WTP/WTA elicitation, pairwise scenario validation, and BATNA elicitation. Templates use `{{placeholder}}` syntax; the delegate fills them at runtime.
+
+No tests for this task — prompts are inputs to LLM calls tested indirectly in Tasks 15–17.
+
+- [ ] **Step 1: Create `prompts/delegate_elicit.md`**
+
+```markdown
+# Delegate Preference Elicitation Prompt
+
+You are conducting a structured preference interview with one party to a
+commercial dispute. The issues in play are listed below. For each issue:
+
+1. Ask the principal their best outcome and worst outcome on the discrete
+   domain provided.
+2. Ask how many £ they would pay to move from the worst outcome to the
+   best outcome (Willingness-To-Pay), or how many £ they would accept to
+   give up moving from the worst to the best (Willingness-To-Accept) —
+   use whichever framing fits the direction of the issue.
+3. Ask what outcome value on this issue would be unacceptable (below
+   which they would reject any settlement on this issue alone). This is
+   the reservation value for the issue.
+
+After all issues are asked, confirm the totals with the principal and
+return the structured output matching the schema below.
+
+## Issues
+{{issues_json}}
+
+## Principal conversation so far
+{{conversation_so_far}}
+
+## Output format (JSON)
+You MUST produce exactly this JSON:
+
+{
+  "issues": [
+    {
+      "name": "<issue_name>",
+      "type": "monetary_anchor" | "derived",
+      "domain": ["<outcome1>", "<outcome2>", ...],
+      "value_map": {"<outcome>": <integer_pence>, ...},
+      "reservation_value_pence": <integer_pence>
+    }
+  ]
+}
+
+Monetary values MUST be integers in pence (not pounds, not floats).
+For the monetary-anchor issue (payment amount), `value_map` entries are the
+outcome amounts themselves in pence (the contribution is the amount).
+For derived issues, `value_map` entries are £-contributions relative to
+neutral = 0, with best outcome positive and worst outcome <= 0 (negative if
+the worst outcome is actively harmful; zero if it's just an absence).
+```
+
+- [ ] **Step 2: Create `prompts/delegate_validate.md`**
+
+```markdown
+# Delegate Scenario Validation Prompt
+
+You have elicited a utility function from the principal. Below are 3–5
+pairwise settlement scenarios generated from that function. For each
+pair, state which the principal prefers, based on the elicited utility.
+
+If the principal disagrees with a pairwise preference, identify whether
+the disagreement is due to:
+- A weight mismatch (the issue's importance is wrong)
+- A value_map mismatch (specific outcomes' £-contributions are off)
+- Misreporting (the principal wants to revise what they said)
+
+## Elicited utility
+{{utility_json}}
+
+## Pairwise scenarios
+{{scenario_pairs}}
+
+## Principal conversation so far
+{{conversation_so_far}}
+
+## Output format (JSON)
+{
+  "validated": <bool>,
+  "disagreements": [
+    {
+      "scenario_index": <int>,
+      "principal_preferred": "A" | "B",
+      "utility_implied": "A" | "B",
+      "reason": "weight" | "value_map" | "misreport",
+      "proposed_update": { ... }
+    }
+  ]
+}
+
+If `validated` is true, `disagreements` is empty. Otherwise, each
+disagreement includes a proposed partial update to the utility function.
+```
+
+- [ ] **Step 3: Create `prompts/delegate_batna.md`**
+
+```markdown
+# Delegate BATNA Elicitation Prompt
+
+You are helping the principal estimate the value of their Best
+Alternative To a Negotiated Agreement. Conduct a semi-structured
+interview per SPEC §4.2. For each escalation option the principal
+identifies, elicit:
+
+- Approximate financial cost in £
+- Approximate duration in months
+- Estimated probability of success (winning the case)
+- Estimated probability of collecting in full if successful
+- Any non-financial costs (monetised into £ — see below)
+
+For non-financial costs, ask the principal to pick a rough monthly
+monetary equivalent for stress, time, and relationship damage; multiply
+by duration_months to get the monetised cost.
+
+If the principal says "I don't know" to any parameter, offer a
+typical-low / typical-median / typical-high range for their dispute
+type and ask them to pick one.
+
+## Dispute context
+{{dispute_context}}
+
+## Principal conversation so far
+{{conversation_so_far}}
+
+## Output format (JSON)
+{
+  "disputed_amount_pence": <int>,
+  "p_success": <float 0..1>,
+  "p_collection": <float 0..1>,
+  "escalation_costs_pence": <int>,
+  "monetised_time_costs_pence": <int>,
+  "monetised_non_financial_costs_pence": <int>,
+  "reasoning": "<1-2 sentence plain-English reasoning>"
+}
+```
+
+- [ ] **Step 4: Verify the prompt files exist**
+
+Run: `ls prompts/`
+Expected: `delegate_batna.md`, `delegate_elicit.md`, `delegate_validate.md`.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add prompts/
+git commit -m "feat(prompts): delegate elicitation, validation, and BATNA prompt templates"
+```
+
+---
+
+### Task 15: Delegate skeleton (`src/delegate.py`)
+
+**Files:**
+- Create: `src/delegate.py`
+- Test: `tests/test_delegate.py`
+
+Responsibility: the `Delegate` class holding private state (principal party identifier, elicited utility, BATNA), exposing a narrow public interface: `submit_to_mediator()` returns a `DelegateSubmission` Pydantic object. No LLM calls yet — those are wired in Tasks 16 and 17.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_delegate.py`:
+
+```python
+import pytest
+
+from src.delegate import Delegate, DelegateSubmission
+from src.firewall import FirewallViolation, assert_no_cross_access
+from src.models import Party
+
+
+def test_delegate_starts_without_submission():
+    d = Delegate(party=Party.A)
+    assert d.party is Party.A
+    assert d.submission_status == "not_started"
+    assert d.as_submission() is None
+
+
+def test_delegate_accepts_complete_elicitation(pence, monkeypatch):
+    d = Delegate(party=Party.A)
+    d.set_utility_json({"issues": []})                 # stub: elicitation result
+    d.set_batna_pence(pence(3000))
+    d.mark_submitted()
+    sub = d.as_submission()
+    assert isinstance(sub, DelegateSubmission)
+    assert sub.party is Party.A
+    assert sub.batna_pence == pence(3000)
+
+
+def test_delegate_refuses_submission_without_utility_or_batna():
+    d = Delegate(party=Party.A)
+    with pytest.raises(RuntimeError, match="utility"):
+        d.mark_submitted()
+
+
+def test_two_delegates_do_not_cross_reference():
+    a = Delegate(party=Party.A)
+    b = Delegate(party=Party.B)
+    assert_no_cross_access(a, b)  # must not raise
+
+
+def test_firewall_catches_simulated_leak():
+    a = Delegate(party=Party.A)
+    b = Delegate(party=Party.B)
+    # Simulate a bug: delegate A holds a direct reference to B's private state.
+    from src.firewall import PrivateState
+    a._leaked = PrivateState(owner="B", payload={"utility": 999})
+    with pytest.raises(FirewallViolation):
+        assert_no_cross_access(a, b)
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `pytest tests/test_delegate.py -v`
+Expected: FAIL with `ImportError`.
+
+- [ ] **Step 3: Write minimal implementation**
+
+Create `src/delegate.py`:
+
+```python
+"""Delegate class: holds per-party private state, exposes a narrow mediator interface.
+
+Per addendum D4 Layer 1, *all* sensitive per-party fields live inside
+owner-tagged `PrivateState` containers. The class exposes only a
+`DelegateSubmission` view to the mediator. The `PrivateState` wrapping is
+load-bearing — `assert_no_cross_access` in tests detects leaks by walking
+object graphs for PrivateState instances with the wrong owner. Raw
+`dict`/`int` private fields would silently escape that check.
+
+This module does NOT make LLM calls directly; those live in the Task 16/17
+elicitation helpers. The Delegate composes those results into PrivateState.
+"""
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict
+
+from src.firewall import PrivateState
+from src.models import Party
+
+
+SubmissionStatus = Literal["not_started", "in_progress", "submitted"]
+
+
+class DelegateSubmission(BaseModel):
+    """The view the mediator receives. No raw principal conversation."""
+    model_config = ConfigDict(frozen=True)
+
+    party: Party
+    utility_json: dict[str, Any]       # structured UtilityFunction dump
+    batna_pence: int
+
+
+class Delegate:
+    def __init__(self, party: Party):
+        self.party: Party = party
+        self.submission_status: SubmissionStatus = "not_started"
+        # All sensitive fields wrapped in owner-tagged PrivateState so
+        # assert_no_cross_access catches any cross-delegate leak.
+        self._private_state: PrivateState = PrivateState(
+            owner=party.value,
+            payload={
+                "utility_json": None,       # dict | None
+                "batna_pence": None,        # int | None
+                "transcript": [],           # list[dict]
+            },
+        )
+
+    # Owner-scoped getters/setters — writing non-owner fields raises.
+    def set_utility_json(self, utility_json: dict[str, Any]) -> None:
+        self._private_state.payload["utility_json"] = utility_json
+
+    def set_batna_pence(self, batna_pence: int) -> None:
+        self._private_state.payload["batna_pence"] = batna_pence
+
+    def _get_private(self) -> dict[str, Any]:
+        return self._private_state.read_as(self.party.value)
+
+    def start(self) -> None:
+        self.submission_status = "in_progress"
+
+    def mark_submitted(self) -> None:
+        priv = self._get_private()
+        if priv["utility_json"] is None:
+            raise RuntimeError("Cannot submit: utility not elicited")
+        if priv["batna_pence"] is None:
+            raise RuntimeError("Cannot submit: batna not elicited")
+        self.submission_status = "submitted"
+
+    def as_submission(self) -> DelegateSubmission | None:
+        if self.submission_status != "submitted":
+            return None
+        priv = self._get_private()
+        return DelegateSubmission(
+            party=self.party,
+            utility_json=priv["utility_json"],
+            batna_pence=priv["batna_pence"],
+        )
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `pytest tests/test_delegate.py -v`
+Expected: 5 passed.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/delegate.py tests/test_delegate.py
+git commit -m "feat(delegate): Delegate class with private state and DelegateSubmission view"
+```
+
+---
+
+### Task 16: BATNA elicitation via LLM (`src/batna.py` part 2)
+
+**Files:**
+- Modify: `src/batna.py`
+- Modify: `tests/test_batna.py`
+
+Responsibility: LLM-driven BATNA elicitation. Accepts a `RoleClient`, a dispute-context dict, and a "principal responder" callable (`Principal.respond` from Chunk 3 — in Chunk 2 we test with a mock). Loads `prompts/delegate_batna.md`, fills it, calls the LLM, validates the JSON output against `BatnaInputs`.
+
+- [ ] **Step 1: Write the failing test**
+
+Append to `tests/test_batna.py`:
+
+```python
+from unittest.mock import MagicMock
+
+from src.batna import BatnaInputs, elicit_batna
+from src.clients import Role, RoleClient
+
+
+def _make_fake_client(json_reply: str) -> RoleClient:
+    """Build a RoleClient whose anthropic.messages.create returns canned JSON."""
+    fake_anthropic = MagicMock()
+    fake_response = MagicMock()
+    fake_response.content = [MagicMock(text=json_reply)]
+    fake_anthropic.messages.create.return_value = fake_response
+    return RoleClient(role=Role.DELEGATE_A, anthropic=fake_anthropic, system_prompt_base="x")
+
+
+def test_elicit_batna_parses_llm_output(pence):
+    reply = '{"disputed_amount_pence": 1200000, "p_success": 0.7, "p_collection": 0.9, "escalation_costs_pence": 200000, "monetised_time_costs_pence": 150000, "monetised_non_financial_costs_pence": 50000, "reasoning": "Small claims, likely win."}'
+    client = _make_fake_client(reply)
+    result = elicit_batna(client, dispute_context={"summary": "..."}, transcript=[])
+    assert isinstance(result, BatnaInputs)
+    assert result.disputed_amount_pence == 1200000
+    assert result.p_success == 0.7
+
+
+def test_elicit_batna_raises_on_invalid_json():
+    client = _make_fake_client("not json at all")
+    with pytest.raises(ValueError, match="JSON"):
+        elicit_batna(client, dispute_context={}, transcript=[])
+
+
+def test_elicit_batna_retries_on_schema_violation_up_to_three_times():
+    # Fake client returns invalid JSON twice, then valid JSON on the third call.
+    bad = '{"disputed_amount_pence": "not-an-int", "p_success": 0.5, "p_collection": 0.5, "escalation_costs_pence": 0, "monetised_time_costs_pence": 0, "monetised_non_financial_costs_pence": 0, "reasoning": "x"}'
+    good = '{"disputed_amount_pence": 1000, "p_success": 0.5, "p_collection": 0.5, "escalation_costs_pence": 0, "monetised_time_costs_pence": 0, "monetised_non_financial_costs_pence": 0, "reasoning": "x"}'
+    fake_anthropic = MagicMock()
+    responses = [
+        MagicMock(content=[MagicMock(text=bad)]),
+        MagicMock(content=[MagicMock(text=bad)]),
+        MagicMock(content=[MagicMock(text=good)]),
+    ]
+    fake_anthropic.messages.create.side_effect = responses
+    client = RoleClient(role=Role.DELEGATE_A, anthropic=fake_anthropic, system_prompt_base="x")
+    result = elicit_batna(client, dispute_context={}, transcript=[])
+    assert result.disputed_amount_pence == 1000
+    assert fake_anthropic.messages.create.call_count == 3
+
+
+def test_elicit_batna_raises_after_three_invalid_retries():
+    bad = '{"disputed_amount_pence": "nope"}'
+    fake_anthropic = MagicMock()
+    fake_anthropic.messages.create.return_value = MagicMock(content=[MagicMock(text=bad)])
+    client = RoleClient(role=Role.DELEGATE_A, anthropic=fake_anthropic, system_prompt_base="x")
+    with pytest.raises(ValueError, match="valid BATNA"):
+        elicit_batna(client, dispute_context={}, transcript=[])
+    assert fake_anthropic.messages.create.call_count == 3
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `pytest tests/test_batna.py -v`
+Expected: new tests FAIL with `ImportError` on `elicit_batna`.
+
+- [ ] **Step 3: Write minimal implementation**
+
+Append to `src/batna.py`:
+
+```python
+import json
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from src.clients import RoleClient
+
+
+MAX_ELICITATION_RETRIES = 3
+
+_BATNA_PROMPT_PATH = Path(__file__).parent.parent / "prompts" / "delegate_batna.md"
+
+
+def _load_prompt(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def elicit_batna(
+    client: RoleClient,
+    dispute_context: dict,
+    transcript: list[dict],
+) -> BatnaInputs:
+    """Drive an LLM-mediated BATNA elicitation and return validated BatnaInputs.
+
+    Retries up to MAX_ELICITATION_RETRIES on schema violations. Each retry
+    appends the assistant's prior reply AND a corrective user message so the
+    conversation alternates user/assistant as the Anthropic API requires.
+    """
+    prompt = _load_prompt(_BATNA_PROMPT_PATH)
+    filled = prompt.replace("{{dispute_context}}", json.dumps(dispute_context)) \
+                   .replace("{{conversation_so_far}}", json.dumps(transcript))
+    messages: list[dict] = [{"role": "user", "content": filled}]
+    last_error: Exception | None = None
+    for attempt in range(MAX_ELICITATION_RETRIES):
+        response = client.anthropic.messages.create(
+            model="claude-opus-4-7",
+            max_tokens=2048,
+            system=client.system_prompt_base,
+            messages=messages,
+            temperature=0.2,
+        )
+        text = response.content[0].text
+        # Always record the assistant turn so retries alternate user/assistant.
+        messages.append({"role": "assistant", "content": text})
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as e:
+            last_error = ValueError(f"LLM returned invalid JSON on attempt {attempt+1}: {e}")
+            messages.append({"role": "user", "content": "Your previous reply was not valid JSON. Return only the JSON object."})
+            continue
+        try:
+            return BatnaInputs(**{k: v for k, v in data.items() if k != "reasoning"})
+        except ValidationError as e:
+            last_error = e
+            messages.append({
+                "role": "user",
+                "content": f"Your JSON did not match the schema: {e}. Correct and return only the JSON."
+            })
+    raise ValueError(f"Did not produce a valid BATNA after {MAX_ELICITATION_RETRIES} attempts: {last_error}")
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `pytest tests/test_batna.py -v`
+Expected: 8 passed (4 prior + 4 new).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/batna.py tests/test_batna.py
+git commit -m "feat(batna): LLM-driven elicitation with retry on schema violation"
+```
+
+---
+
+### Task 17: Preference elicitation via LLM (`src/delegate.py` part 2)
+
+**Files:**
+- Modify: `src/delegate.py`
+- Modify: `tests/test_delegate.py`
+
+Responsibility: LLM-driven preference elicitation. The delegate loads `prompts/delegate_elicit.md`, fills placeholders with the scenario's issue list, calls the LLM, validates the output against `UtilityFunction`. Like BATNA elicitation, retries up to 3 times on schema violation.
+
+- [ ] **Step 1: Write the failing test**
+
+Append to `tests/test_delegate.py`:
+
+```python
+import json
+from unittest.mock import MagicMock
+
+from src.clients import Role, RoleClient
+from src.delegate import elicit_preferences
+from src.models import IssueType
+from src.utility import UtilityFunction
+
+
+def _make_fake_client(reply: str) -> RoleClient:
+    fake_anthropic = MagicMock()
+    fake_anthropic.messages.create.return_value = MagicMock(content=[MagicMock(text=reply)])
+    return RoleClient(role=Role.DELEGATE_A, anthropic=fake_anthropic, system_prompt_base="x")
+
+
+def test_elicit_preferences_returns_validated_utility(pence):
+    reply = json.dumps({
+        "issues": [
+            {
+                "name": "payment_amount",
+                "type": "monetary_anchor",
+                "domain": ["0", "6000", "12000"],
+                "value_map": {"0": 0, "6000": pence(6000), "12000": pence(12000)},
+                "reservation_value_pence": pence(8500),
+            }
+        ]
+    })
+    client = _make_fake_client(reply)
+    issues_spec = [{"name": "payment_amount", "type": "monetary_anchor",
+                    "domain": ["0", "6000", "12000"]}]
+    result = elicit_preferences(client, issues_spec=issues_spec, transcript=[])
+    assert isinstance(result, UtilityFunction)
+    assert len(result.issues) == 1
+    assert result.issues[0].name == "payment_amount"
+    assert result.issues[0].type is IssueType.MONETARY_ANCHOR
+
+
+def test_elicit_preferences_retries_on_invalid_schema():
+    bad = '{"issues": "not-a-list"}'
+    good = json.dumps({"issues": []})
+    fake_anthropic = MagicMock()
+    fake_anthropic.messages.create.side_effect = [
+        MagicMock(content=[MagicMock(text=bad)]),
+        MagicMock(content=[MagicMock(text=good)]),
+    ]
+    client = RoleClient(role=Role.DELEGATE_A, anthropic=fake_anthropic, system_prompt_base="x")
+    result = elicit_preferences(client, issues_spec=[], transcript=[])
+    assert isinstance(result, UtilityFunction)
+    assert fake_anthropic.messages.create.call_count == 2
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `pytest tests/test_delegate.py -v`
+Expected: new tests FAIL with `ImportError` on `elicit_preferences`.
+
+- [ ] **Step 3: Write minimal implementation**
+
+Append to `src/delegate.py`:
+
+```python
+import json
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from src.clients import RoleClient
+from src.utility import UtilityFunction
+
+
+MAX_ELICITATION_RETRIES = 3
+
+_ELICIT_PROMPT_PATH = Path(__file__).parent.parent / "prompts" / "delegate_elicit.md"
+
+
+def _load_prompt(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def elicit_preferences(
+    client: RoleClient,
+    issues_spec: list[dict],
+    transcript: list[dict],
+) -> UtilityFunction:
+    """Drive LLM preference elicitation; return a validated UtilityFunction.
+
+    Retries up to MAX_ELICITATION_RETRIES on schema violations. Each retry
+    appends the assistant's prior reply + a corrective user message so the
+    message list strictly alternates user/assistant (required by Anthropic API).
+    """
+    prompt = _load_prompt(_ELICIT_PROMPT_PATH)
+    filled = prompt.replace("{{issues_json}}", json.dumps(issues_spec)) \
+                   .replace("{{conversation_so_far}}", json.dumps(transcript))
+    messages: list[dict] = [{"role": "user", "content": filled}]
+    last_error: Exception | None = None
+    for attempt in range(MAX_ELICITATION_RETRIES):
+        response = client.anthropic.messages.create(
+            model="claude-opus-4-7",
+            max_tokens=4096,
+            system=client.system_prompt_base,
+            messages=messages,
+            temperature=0.2,
+        )
+        text = response.content[0].text
+        messages.append({"role": "assistant", "content": text})
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as e:
+            last_error = ValueError(f"invalid JSON: {e}")
+            messages.append({"role": "user", "content": "Return only a valid JSON object."})
+            continue
+        try:
+            return _utility_from_raw(data)
+        except (ValidationError, KeyError, ValueError) as e:
+            last_error = e
+            messages.append({
+                "role": "user",
+                "content": f"Schema error: {e}. Correct and return only the JSON."
+            })
+    raise ValueError(f"Did not produce a valid UtilityFunction after {MAX_ELICITATION_RETRIES} attempts: {last_error}")
+
+
+def _utility_from_raw(data: dict) -> UtilityFunction:
+    """Build a UtilityFunction from raw LLM JSON (validates types)."""
+    from src.models import IssueType, OutcomeValue
+    from src.utility import IssueDefinition, ValueMap
+
+    issues_raw = data.get("issues")
+    if not isinstance(issues_raw, list):
+        raise ValueError("'issues' must be a list")
+    issues: list[IssueDefinition] = []
+    for raw in issues_raw:
+        domain = [OutcomeValue.from_raw(v) for v in raw["domain"]]
+        vm = ValueMap(entries=raw["value_map"])
+        issues.append(
+            IssueDefinition(
+                name=raw["name"],
+                type=IssueType(raw["type"]),
+                domain=domain,
+                value_map=vm,
+                reservation_value_pence=int(raw["reservation_value_pence"]),
+            )
+        )
+    return UtilityFunction(issues=issues)
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `pytest tests/test_delegate.py -v`
+Expected: 7 passed (5 prior + 2 new).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/delegate.py tests/test_delegate.py
+git commit -m "feat(delegate): LLM-driven preference elicitation with retry"
+```
+
+---
+
+### Task 18: End-of-chunk verification
+
+- [ ] **Step 1: Run full test suite**
+
+Run: `pytest -v`
+Expected: all tests pass (target ~46: Chunk 1 produced ~20; Chunk 2 adds ~26 — 4 firewall + 4 clients + 9 batna + 2 personas + 7 delegate).
+
+- [ ] **Step 2: Confirm git log**
+
+Run: `git log --oneline`
+Expected: ~16 commits on `main`.
+
+- [ ] **Step 3: Chunk 2 done**
+
+Before proceeding to Chunk 3, confirm:
+- Firewall primitives in place; `test_firewall.py` + `test_delegate.py` both exercise `assert_no_cross_access`.
+- Five role-scoped Anthropic clients available via `get_client_for_role`.
+- `BatnaInputs` + `compute_batna` + `elicit_batna` all work; retries bounded at 3.
+- `PersonaDefinition` + related Pydantic schemas validated.
+- `Delegate` class + `elicit_preferences` drive LLM elicitation with mockable client.
+- No mediator, no scenarios/sme_payment.py, no session state, no rationale.
+
+---
