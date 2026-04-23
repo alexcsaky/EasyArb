@@ -13,7 +13,7 @@ Stateful attributes set after both submissions arrive:
 """
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Callable
 
 from pydantic import BaseModel, ConfigDict
 
