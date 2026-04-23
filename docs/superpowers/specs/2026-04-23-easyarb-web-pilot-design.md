@@ -153,7 +153,10 @@ class DisputeContext(BaseModel):
     disputed_amount_pence: int = Field(ge=1)
 
 class WizardSession(BaseModel):
-    model_config = ConfigDict(arbitrary_types_allowed=True)
+    # All fields are Pydantic-native, so arbitrary_types_allowed is NOT needed.
+    # The per-session asyncio.Lock lives in a sidecar dict
+    # `web.state._session_locks: dict[str, asyncio.Lock]`, NOT on this model —
+    # that keeps the model cleanly serialisable for future SQLite persistence.
     session_id: str
     current_step: int = 1
     active_role: str = "shared"                   # "shared" | "party_a" | "party_b" | "sealed"
@@ -354,7 +357,7 @@ Tailwind and htmx are CDN-loaded in `layout.html`; no Python dependency.
 2. `state.WizardSession.get_or_create(cookie)` returns the session dict from the in-memory store.
 3. Each screen's handler (GET) renders its template with the session's current data. Each POST validates input, updates the session, and redirects or returns the next step's template.
 4. Autofill button POSTs to `/autofill/party_a` (or `_b`), which loads the canonical persona from `demo_data.py` and writes it into the session, then redirects to step 4 (or step 11).
-5. Screen 9 (firewall transition) is one-way: the POST handler clears any "active role = party_a" marker, and the session preserves Party A's data in a structurally isolated field the Party B screens cannot read.
+5. Screen 9 (firewall transition) is one-way: per §4.3 the POST handler copies `party_a_draft` into `sealed_party_a`, clears `party_a_draft`, sets `active_role = "party_b"`, and advances `current_step` to 10. Party B templates only read `party_b_draft`; `sealed_party_a` is accessed only by the mediate handler in step 13→14.
 6. Screen 13's "Run mediation" POST calls `mediate.run_web_session(session_data)` → builds a transient scenario → delegates → mediator → `run_phase_1`. If no Nash settlement, falls back to impasse artefact. Renders `step_14_settlement.html` with the rendered markdown inline.
 7. Download-as-markdown button serves the same markdown as `Content-Type: text/markdown` with `Content-Disposition: attachment`.
 
@@ -425,12 +428,12 @@ Exactly these tests exist at the end of the level-up. Test count target: **131**
   15. Step 13 POST with incomplete inputs returns 400.
 
 `tests/web/test_mediate.py`
-  16. Step 13 "seal" POST with mocked `mediator_anthropic_factory` (offline canned rationale) returns a `303` to `/mediate/status/{sid}`; subsequent poll returns 200 with redirect to `/step/14`.
+  16. Step 13 "seal" POST with mocked `mediator_anthropic_factory` (offline canned rationale) returns 200 with an interstitial HTML page containing an htmx poll targeting `/mediate/status/{sid}`; subsequent GET of the status endpoint (once mediation completes) returns 303 to `/step/14`.
   17. `/step/14` HTML contains "SETTLEMENT AGREEMENT", the dispute summary, and the rationale block.
 
 `tests/web/test_session_state.py`
   18. New cookie on first GET; same cookie on second GET; two separate cookies yield two independent sessions.
-  19. Concurrent POSTs to the same session serialise (asserts via an artificial delay in a mocked handler) — last-writer-wins behaviour.
+  19. Concurrent POSTs to the same session serialise under the per-session `asyncio.Lock`; final state reflects the last request to acquire the lock (asserted via an artificial delay in a mocked handler).
 
 **Existing 112 tests pass unmodified.** The `src/` modules are not changed beyond the additive `run_web_session`, `WizardSubmission`, `SettlementResult`, and the extracted `src/config.load_env`.
 
@@ -445,10 +448,6 @@ Before declaring the level-up done, the non-implementer walks through:
 5. **Offline mode:** set `OFFLINE_MODE=1` and repeat step 2. Confirm no real API calls occur and the canned rationale appears.
 
 A checked box for each of these five is the gate for declaring success criterion #1 met.
-
-### Manual / QA
-
-Before declaring the level-up done, someone other than the implementer should walk through the full wizard, enter realistic numbers for a made-up dispute, and confirm the settlement output is coherent. Pilot SME pre-meeting checklist should include this run.
 
 ---
 
