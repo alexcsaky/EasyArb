@@ -120,3 +120,56 @@ def filter_settlement_terms(
     `filter_rationale_text`.
     """
     return None
+
+
+# ---------------------------------------------------------------------------
+# Log-entry redaction (addendum D8)
+# ---------------------------------------------------------------------------
+from src.logger import PrivacyTag   # imported here, not at top, to keep the
+                                     # module's primary API (filter_*) crisply
+                                     # above the secondary log-redaction API.
+
+
+_PRIVATE_TAGS = {
+    PrivacyTag.PRIVATE_A.value,
+    PrivacyTag.PRIVATE_B.value,
+    PrivacyTag.PRIVATE_BOTH.value,
+}
+
+
+def _placeholder_for(value, tag: str) -> dict:
+    """Produce a typed, structure-preserving placeholder."""
+    if isinstance(value, bool):
+        return {"value": f"<redacted:{tag}>", "type": "bool"}
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return {"value": f"<redacted:{tag}>", "type": "number"}
+    if isinstance(value, str):
+        return {"value": f"<redacted:{tag}>", "type": "string", "length": len(value)}
+    if isinstance(value, list):
+        return {"value": f"<redacted:{tag}>", "type": "list", "length": len(value)}
+    if isinstance(value, dict):
+        return {"value": f"<redacted:{tag}>", "type": "dict", "key_count": len(value)}
+    return {"value": f"<redacted:{tag}>", "type": "unknown"}
+
+
+def redact_log_entry(entry: dict) -> dict:
+    """Return a redacted copy of `entry` suitable for `audit.log.jsonl`.
+
+    Fields tagged with private privacy classes are replaced by typed placeholders
+    that preserve shape. firewall_violation records pass through verbatim
+    (minus the `_privacy` tag itself, which is metadata).
+    """
+    privacy = entry.get("_privacy", {})
+    is_violation = any(
+        v == PrivacyTag.FIREWALL_VIOLATION.value for v in privacy.values()
+    )
+    out: dict = {}
+    for key, value in entry.items():
+        if key == "_privacy":
+            continue
+        tag = privacy.get(key, PrivacyTag.PUBLIC.value)
+        if is_violation or tag not in _PRIVATE_TAGS:
+            out[key] = value
+        else:
+            out[key] = _placeholder_for(value, tag)
+    return out

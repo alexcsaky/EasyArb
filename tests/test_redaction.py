@@ -52,3 +52,56 @@ def test_filter_is_exempt_on_settlement_fields():
     settlement = {"payment_amount": "8500", "written_release": "yes"}
     # Even though 8500 matches Party B's private reservation, this is a legit settlement.
     filter_settlement_terms(settlement, private_numerics_pence=[850000])   # must not raise
+
+
+# ---------------------------------------------------------------------------
+# Log redaction tests (D8)
+# ---------------------------------------------------------------------------
+from src.logger import PrivacyTag
+from src.redaction import redact_log_entry
+
+
+def test_redact_log_entry_replaces_private_fields():
+    entry = {
+        "event": "elicitation_complete",
+        "timestamp": "2026-04-23T12:00:00Z",
+        "party": "A",
+        "utility_total_pence": 1_200_000,
+        "_privacy": {
+            "utility_total_pence": PrivacyTag.PRIVATE_A.value,
+            "party": PrivacyTag.PUBLIC.value,
+            "event": PrivacyTag.PUBLIC.value,
+            "timestamp": PrivacyTag.PUBLIC.value,
+        },
+    }
+    redacted = redact_log_entry(entry)
+    assert redacted["party"] == "A"
+    assert redacted["event"] == "elicitation_complete"
+    assert redacted["utility_total_pence"] == {
+        "value": "<redacted:private_a>",
+        "type": "number",
+    }
+
+
+def test_redact_log_entry_preserves_firewall_violation_verbatim():
+    entry = {
+        "type": "firewall_violation",
+        "attempted_at": "2026-04-23T12:05:00Z",
+        "violating_content": "The figure of 8500 was key.",
+        "matched_private_field": "delegate_b.submission.utility.payment_amount.reservation_value",
+        "_privacy": {"type": PrivacyTag.FIREWALL_VIOLATION.value},
+    }
+    redacted = redact_log_entry(entry)
+    assert redacted["violating_content"] == "The figure of 8500 was key."
+    assert "_privacy" not in redacted
+
+
+def test_redact_string_field_preserves_length_hint():
+    entry = {
+        "raw_note": "confidential message",
+        "_privacy": {"raw_note": PrivacyTag.PRIVATE_A.value},
+    }
+    redacted = redact_log_entry(entry)
+    assert redacted["raw_note"]["type"] == "string"
+    assert redacted["raw_note"]["length"] == len("confidential message")
+    assert redacted["raw_note"]["value"] == "<redacted:private_a>"
