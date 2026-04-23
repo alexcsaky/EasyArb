@@ -17,12 +17,20 @@ import json
 from pathlib import Path
 from typing import Callable
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.clients import RoleClient
 from src.delegate import DelegateSubmission
 from src.issue_expansion import Candidate, generate_candidates
-from src.models import IssueType, OutcomeValue, Party
+from src.models import (
+    IssueType,
+    OutcomeValue,
+    Party,
+    Proposal,
+    RatificationResponse,
+    RejectionCategory,
+    RejectionReason,
+)
 from src.nash import (
     DEFAULT_GRID_BUDGET,
     GridTooLarge,
@@ -38,10 +46,14 @@ from src.utility import IssueDefinition, UtilityFunction, ValueMap
 
 MAX_PHASE2_ROUNDS = 2
 MAX_RATIONALE_RETRIES = 3
+MAX_REJECTIONS_PER_PARTY = 3
 _RATIONALE_PROMPT_PATH = Path(__file__).parent.parent / "prompts" / "mediator_rationale.md"
 
 
 InterestResolver = Callable[["Candidate"], dict[Party, dict]]
+ResponseCollector = Callable[[Proposal, Party], RatificationResponse]
+UtilityUpdater = Callable[[UtilityFunction, RejectionReason], UtilityFunction]
+RationaleGenerator = Callable[["DecisionRecord"], "Rationale"]
 
 
 class DecisionRecord(BaseModel):
@@ -65,6 +77,15 @@ class Rationale(BaseModel):
     settlement_summary: str
     why_this: str
     issue_rationales: list[IssueRationale]
+
+
+class Phase3Outcome(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    status: str                          # "success" | "impasse" | "terminated"
+    final_decision: DecisionRecord | None = None
+    final_proposal: Proposal | None = None
+    rejection_counts: dict[Party, int] = Field(default_factory=dict)
+    impasse_reason: str | None = None    # "rejection_cap" | "ir_empty_phase2_exhausted"
 
 
 def _utility_from_dump(dump: dict) -> UtilityFunction:
@@ -303,3 +324,93 @@ class Mediator:
                     strings_neg.append(e.string)
                 continue
         raise last_error if last_error else RuntimeError("Rationale failed for unknown reason")
+
+    def run_phase_3(
+        self,
+        response_collector: ResponseCollector,
+        utility_updater: UtilityUpdater,
+        rationale_generator: RationaleGenerator,
+        revalidation_hook: Callable[[Party], "UtilityFunction | None"] | None = None,
+    ) -> Phase3Outcome:
+        """Loop: run Phase 1 → propose → collect both → process → repeat.
+
+        Terminates on both-accept (success), party-terminate (terminated),
+        or per-party rejection cap (impasse). IR-empty handling delegated
+        to the caller via Phase 2 trigger (session-level orchestration).
+        """
+        rejection_counts: dict[Party, int] = {Party.A: 0, Party.B: 0}
+
+        while True:
+            record = self.run_phase_1()
+            if record.nash_result is None:
+                return Phase3Outcome(
+                    status="impasse",
+                    final_decision=record,
+                    rejection_counts=rejection_counts,
+                    impasse_reason="ir_empty_phase2_exhausted",
+                )
+
+            # Sensitivity-flagged revalidation (SPEC §7.4).
+            if (
+                revalidation_hook is not None
+                and record.sensitivity_report is not None
+                and not record.sensitivity_report.stable
+            ):
+                flipped_under = record.sensitivity_report.flipped_under
+                revised = False
+                if any("u_a" in name for name in flipped_under):
+                    updated = revalidation_hook(Party.A)
+                    if updated is not None:
+                        self._u_a = updated
+                        revised = True
+                if any("u_b" in name for name in flipped_under):
+                    updated = revalidation_hook(Party.B)
+                    if updated is not None:
+                        self._u_b = updated
+                        revised = True
+                if revised:
+                    continue
+
+            rationale = rationale_generator(record)
+            proposal = Proposal(settlement=record.nash_result.settlement, rationale=rationale.model_dump())
+
+            # Deterministic synchronous barrier: collect BOTH before applying updates.
+            response_a = response_collector(proposal, Party.A)
+            response_b = response_collector(proposal, Party.B)
+
+            if response_a.verdict == "terminate" or response_b.verdict == "terminate":
+                return Phase3Outcome(
+                    status="terminated",
+                    final_decision=record,
+                    final_proposal=proposal,
+                    rejection_counts=rejection_counts,
+                )
+
+            if response_a.verdict == "accept" and response_b.verdict == "accept":
+                return Phase3Outcome(
+                    status="success",
+                    final_decision=record,
+                    final_proposal=proposal,
+                    rejection_counts=rejection_counts,
+                )
+
+            if response_a.verdict == "reject":
+                rejection_counts[Party.A] += 1
+                assert response_a.rejection_reason is not None and self._u_a is not None
+                self._u_a = utility_updater(self._u_a, response_a.rejection_reason)
+            if response_b.verdict == "reject":
+                rejection_counts[Party.B] += 1
+                assert response_b.rejection_reason is not None and self._u_b is not None
+                self._u_b = utility_updater(self._u_b, response_b.rejection_reason)
+
+            if (
+                rejection_counts[Party.A] >= MAX_REJECTIONS_PER_PARTY
+                or rejection_counts[Party.B] >= MAX_REJECTIONS_PER_PARTY
+            ):
+                return Phase3Outcome(
+                    status="impasse",
+                    final_decision=record,
+                    final_proposal=proposal,
+                    rejection_counts=rejection_counts,
+                    impasse_reason="rejection_cap",
+                )

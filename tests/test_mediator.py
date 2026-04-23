@@ -279,3 +279,185 @@ def test_mediator_raises_after_three_rationale_leaks(pence):
             private_numerics_pence=[850000],
             private_strings=[],
         )
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 loop tests (rejection, accept, terminate, cap)
+# ---------------------------------------------------------------------------
+from src.mediator import (
+    MAX_REJECTIONS_PER_PARTY,
+    Phase3Outcome,
+    Rationale,
+)
+from src.models import RatificationResponse, RejectionCategory, RejectionReason
+
+
+def _rationale_stub() -> Rationale:
+    return Rationale(settlement_summary="s", why_this="w", issue_rationales=[])
+
+
+def _accept_response() -> RatificationResponse:
+    return RatificationResponse(verdict="accept")
+
+
+def _reject_response(category: RejectionCategory, text: str) -> RatificationResponse:
+    return RatificationResponse(
+        verdict="reject",
+        rejection_reason=RejectionReason(category=category, free_text=text),
+    )
+
+
+def test_phase_3_both_accept_succeeds(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+
+    def responses_for(_proposal, party):
+        return _accept_response()
+
+    def updater(_utility, _reason):
+        raise AssertionError("Should not be called on accept")
+
+    def rationale_gen(_record):
+        return _rationale_stub()
+
+    outcome = m.run_phase_3(
+        response_collector=responses_for,
+        utility_updater=updater,
+        rationale_generator=rationale_gen,
+    )
+    assert outcome.status == "success"
+    assert outcome.final_decision is not None
+
+
+def test_phase_3_batched_both_reject_then_accept(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+    call_log: list[tuple[int, Party]] = []
+
+    def responses_for(_proposal, party):
+        call_log.append((len(call_log), party))
+        if len(call_log) <= 2:
+            return _reject_response(RejectionCategory.PAYMENT_AMOUNT, "too low")
+        return _accept_response()
+
+    def updater(utility, _reason):
+        return utility
+
+    def rationale_gen(_record):
+        return _rationale_stub()
+
+    outcome = m.run_phase_3(
+        response_collector=responses_for,
+        utility_updater=updater,
+        rationale_generator=rationale_gen,
+    )
+    assert outcome.status == "success"
+    parties_round_1 = {p for _, p in call_log[:2]}
+    assert parties_round_1 == {Party.A, Party.B}
+
+
+def test_phase_3_rejection_cap_produces_impasse(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+
+    def responses_for(_proposal, _party):
+        return _reject_response(RejectionCategory.OVERALL_UNACCEPTABLE, "no")
+
+    def updater(utility, _reason):
+        return utility
+
+    def rationale_gen(_record):
+        return _rationale_stub()
+
+    outcome = m.run_phase_3(
+        response_collector=responses_for,
+        utility_updater=updater,
+        rationale_generator=rationale_gen,
+    )
+    assert outcome.status == "impasse"
+    assert outcome.impasse_reason == "rejection_cap"
+    assert outcome.rejection_counts[Party.A] == MAX_REJECTIONS_PER_PARTY
+
+
+def test_phase_3_asymmetric_rejection_reoptimises(pence):
+    """SPEC §9.4: A accepts, B rejects → re-optimise; A re-reviews (acceptance doesn't carry forward)."""
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+
+    call_log: list[tuple[int, Party, str]] = []
+
+    def responses_for(_proposal, party):
+        idx = len(call_log)
+        if idx < 2:
+            verdict = "accept" if party is Party.A else "reject"
+        else:
+            verdict = "accept"
+        call_log.append((idx, party, verdict))
+        if verdict == "accept":
+            return _accept_response()
+        return _reject_response(RejectionCategory.OVERALL_UNACCEPTABLE, "not yet")
+
+    def updater(utility, _reason):
+        return utility
+
+    def rationale_gen(_record):
+        return _rationale_stub()
+
+    outcome = m.run_phase_3(
+        response_collector=responses_for,
+        utility_updater=updater,
+        rationale_generator=rationale_gen,
+    )
+    assert outcome.status == "success"
+    a_queries = [idx for idx, party, _ in call_log if party is Party.A]
+    assert len(a_queries) == 2
+    b_queries = [idx for idx, party, _ in call_log if party is Party.B]
+    assert len(b_queries) == 2
+
+
+def test_phase_3_terminate_short_circuits(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+
+    def responses_for(_proposal, party):
+        if party is Party.A:
+            return RatificationResponse(verdict="terminate")
+        return _accept_response()
+
+    def updater(utility, _reason):
+        return utility
+
+    def rationale_gen(_record):
+        return _rationale_stub()
+
+    outcome = m.run_phase_3(
+        response_collector=responses_for,
+        utility_updater=updater,
+        rationale_generator=rationale_gen,
+    )
+    assert outcome.status == "terminated"
