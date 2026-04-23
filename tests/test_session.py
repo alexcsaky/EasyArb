@@ -1,0 +1,65 @@
+import json
+
+import pytest
+
+from src.session import Phase, Session, SessionCorrupt
+
+
+def test_session_create_writes_initial_session_json(tmp_path):
+    s = Session.create(session_id="test-001", scenario_name="sme_payment", base_dir=tmp_path)
+    session_file = tmp_path / "test-001" / "session.json"
+    assert session_file.exists()
+    data = json.loads(session_file.read_text())
+    assert data["phase"] == Phase.ELICITATION.value
+    assert data["session_id"] == "test-001"
+
+
+def test_session_role_files_written_before_session_json(tmp_path, monkeypatch):
+    """Write-order invariant: role files are written before session.json on any transition."""
+    s = Session.create(session_id="wo-test", scenario_name="sme_payment", base_dir=tmp_path)
+    write_order: list[str] = []
+    real_write = s._atomic_write_json
+
+    def spy_write(path, data):
+        write_order.append(path.name)
+        real_write(path, data)
+
+    # Replace at the instance level. The Session's internal calls go through
+    # self._atomic_write_json which resolves to the instance attribute first.
+    s._atomic_write_json = spy_write  # type: ignore[assignment]
+
+    from src.delegate import DelegateSubmission
+    from src.models import Party
+
+    s.record_submission(DelegateSubmission(
+        party=Party.A,
+        utility_json={"issues": []},
+        batna_pence=0,
+    ))
+    # delegate_a.json is written first, session.json last.
+    assert write_order.index("delegate_a.json") < write_order.index("session.json")
+
+
+def test_session_resume_detects_role_file_ahead_of_phase(tmp_path):
+    s = Session.create(session_id="resume-test", scenario_name="sme_payment", base_dir=tmp_path)
+    # Simulate a crash: delegate_a.json committed but session.json still at ELICITATION start.
+    (tmp_path / "resume-test" / "delegate_a.json").write_text(json.dumps({
+        "submission": {"status": "submitted", "utility_json": {"issues": []}, "batna_pence": 0}
+    }))
+    s2 = Session.load(session_id="resume-test", base_dir=tmp_path)
+    assert s2.phase == Phase.ELICITATION
+
+
+def test_session_corrupt_when_session_json_ahead_of_role_files(tmp_path):
+    """If session.json says PHASE_1 but role files lack submissions → CorruptSessionState."""
+    session_dir = tmp_path / "corrupt"
+    session_dir.mkdir()
+    (session_dir / "session.json").write_text(json.dumps({
+        "session_id": "corrupt",
+        "scenario_name": "sme_payment",
+        "phase": Phase.PHASE_1.value,
+        "phase2_rounds_used": 0,
+        "rejections": {"A": 0, "B": 0},
+    }))
+    with pytest.raises(SessionCorrupt):
+        Session.load(session_id="corrupt", base_dir=tmp_path)

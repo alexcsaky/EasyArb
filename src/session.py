@@ -1,0 +1,117 @@
+"""Session orchestration (addendum D5, D7).
+
+Per-role file layout under `{base_dir}/{session_id}/`:
+    session.json         # shared metadata + phase (source of truth)
+    delegate_a.json      # party A private state
+    delegate_b.json      # party B private state
+    mediator.json        # mediator-only decision records
+    log.jsonl            # live privacy-tagged events (redacted at session-end)
+
+Write-order invariant: role files written first (via temp + rename), then
+session.json LAST. Resume-on-interrupt tolerates role files being ahead of
+session.json (normal crash recovery) but raises SessionCorrupt if session.json
+is ahead of role files.
+"""
+from __future__ import annotations
+
+import json
+import os
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from src.delegate import DelegateSubmission
+from src.models import Party
+
+
+class Phase(str, Enum):
+    ELICITATION = "elicitation"
+    PHASE_1 = "phase_1"
+    PHASE_2 = "phase_2"
+    PHASE_3 = "phase_3"
+    COMPLETE = "complete"
+    IMPASSE = "impasse"
+    STALLED = "stalled"
+
+
+class SessionCorrupt(Exception):
+    """Session state on disk violates invariants."""
+
+
+class Session:
+    def __init__(self, session_id: str, scenario_name: str, base_dir: Path, phase: Phase):
+        self.session_id = session_id
+        self.scenario_name = scenario_name
+        self.base_dir = Path(base_dir)
+        self.phase = phase
+        self.phase2_rounds_used = 0
+        self.rejections = {"A": 0, "B": 0}
+
+    @property
+    def dir(self) -> Path:
+        return self.base_dir / self.session_id
+
+    @classmethod
+    def create(cls, session_id: str, scenario_name: str, base_dir: Path) -> "Session":
+        base_dir = Path(base_dir)
+        (base_dir / session_id).mkdir(parents=True, exist_ok=True)
+        s = cls(session_id, scenario_name, base_dir, Phase.ELICITATION)
+        s._persist_session_json()
+        return s
+
+    @classmethod
+    def load(cls, session_id: str, base_dir: Path) -> "Session":
+        base_dir = Path(base_dir)
+        session_file = base_dir / session_id / "session.json"
+        if not session_file.exists():
+            raise SessionCorrupt(f"session.json missing for {session_id}")
+        data = json.loads(session_file.read_text(encoding="utf-8"))
+        s = cls(
+            session_id=data["session_id"],
+            scenario_name=data["scenario_name"],
+            base_dir=base_dir,
+            phase=Phase(data["phase"]),
+        )
+        s.phase2_rounds_used = data.get("phase2_rounds_used", 0)
+        s.rejections = data.get("rejections", {"A": 0, "B": 0})
+
+        # Verify role files are consistent with claimed phase.
+        if s.phase in (Phase.PHASE_1, Phase.PHASE_2, Phase.PHASE_3):
+            for role_file in ("delegate_a.json", "delegate_b.json"):
+                path = s.dir / role_file
+                if not path.exists():
+                    raise SessionCorrupt(
+                        f"phase={s.phase.value} requires {role_file} but it is missing"
+                    )
+        return s
+
+    def record_submission(self, submission: DelegateSubmission) -> None:
+        role_file = "delegate_a.json" if submission.party is Party.A else "delegate_b.json"
+        payload = {"submission": {
+            "status": "submitted",
+            "utility_json": submission.utility_json,
+            "batna_pence": submission.batna_pence,
+        }}
+        # Role file first, then session.json.
+        self._atomic_write_json(self.dir / role_file, payload)
+        self._persist_session_json()
+
+    def _atomic_write_json(self, path: Path, data: dict) -> None:
+        """Write then rename — avoids partial writes on interrupt."""
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _persist_session_json(self) -> None:
+        payload = {
+            "session_id": self.session_id,
+            "scenario_name": self.scenario_name,
+            "phase": self.phase.value,
+            "phase2_rounds_used": self.phase2_rounds_used,
+            "rejections": self.rejections,
+        }
+        self._atomic_write_json(self.dir / "session.json", payload)
+
+    def set_phase(self, phase: Phase) -> None:
+        self.phase = phase
+        self._persist_session_json()
