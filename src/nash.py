@@ -6,6 +6,7 @@ Addendum §6 (D6) specifies:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from itertools import product
 from typing import Iterator
 
@@ -74,3 +75,84 @@ def pareto_frontier(
             frontier.append(s)
             running_max_b = ub
     return frontier
+
+
+@dataclass(frozen=True)
+class NashResult:
+    settlement: dict[str, str]
+    u_a: int
+    u_b: int
+    batna_a: int
+    batna_b: int
+    nash_product: int          # (u_a - batna_a) * (u_b - batna_b), in pence^2
+    ir_set: list[dict[str, str]]
+    pareto_ir_set: list[dict[str, str]]
+    low_gain_flag: bool        # True if either party's gain is < 20% of their preference range
+
+
+def individually_rational(
+    settlements: list[dict[str, str]],
+    u_a: "UtilityFunction",
+    u_b: "UtilityFunction",
+    batna_a: int,
+    batna_b: int,
+) -> list[dict[str, str]]:
+    return [
+        s for s in settlements
+        if u_a.total_contribution(s) >= batna_a and u_b.total_contribution(s) >= batna_b
+    ]
+
+
+def _preference_range(u: "UtilityFunction", settlements: list[dict[str, str]]) -> int:
+    """The gap between the max and min total contribution over the given settlements."""
+    if not settlements:
+        return 0
+    scores = [u.total_contribution(s) for s in settlements]
+    return max(scores) - min(scores)
+
+
+def nash_bargain(
+    settlements: list[dict[str, str]],
+    u_a: "UtilityFunction",
+    u_b: "UtilityFunction",
+    batna_a: int,
+    batna_b: int,
+) -> NashResult | None:
+    ir = individually_rational(settlements, u_a, u_b, batna_a, batna_b)
+    if not ir:
+        return None
+    pareto_ir = pareto_frontier(ir, u_a, u_b)
+    if not pareto_ir:
+        return None
+
+    best: tuple[int, dict[str, str]] | None = None
+    for s in pareto_ir:
+        gain_a = u_a.total_contribution(s) - batna_a
+        gain_b = u_b.total_contribution(s) - batna_b
+        product = gain_a * gain_b
+        if best is None or product > best[0]:
+            best = (product, s)
+    assert best is not None
+
+    chosen_product, chosen = best
+    chosen_ua = u_a.total_contribution(chosen)
+    chosen_ub = u_b.total_contribution(chosen)
+    range_a = _preference_range(u_a, settlements)
+    range_b = _preference_range(u_b, settlements)
+    gain_a = chosen_ua - batna_a
+    gain_b = chosen_ub - batna_b
+    low_gain = (
+        (range_a > 0 and gain_a * 5 < range_a)  # gain < 20% of range_a
+        or (range_b > 0 and gain_b * 5 < range_b)
+    )
+    return NashResult(
+        settlement=chosen,
+        u_a=chosen_ua,
+        u_b=chosen_ub,
+        batna_a=batna_a,
+        batna_b=batna_b,
+        nash_product=chosen_product,
+        ir_set=ir,
+        pareto_ir_set=pareto_ir,
+        low_gain_flag=low_gain,
+    )

@@ -93,3 +93,48 @@ def test_pareto_frontier_handles_ties():
     u_b = _utility_from_scalar("k", {"x": 5, "y": 5})
     frontier = pareto_frontier([{"k": "x"}, {"k": "y"}], u_a, u_b)
     assert len(frontier) == 2
+
+
+from src.nash import NashResult, individually_rational, nash_bargain
+
+
+def test_individually_rational_filters_below_batna():
+    u_a = _utility_from_scalar("k", {"x": 10, "y": 4, "z": 1})
+    u_b = _utility_from_scalar("k", {"x": 1, "y": 5, "z": 10})
+    settlements = [{"k": "x"}, {"k": "y"}, {"k": "z"}]
+    # A's BATNA = 3, B's BATNA = 3 → only "y" is IR for both.
+    ir = individually_rational(settlements, u_a, u_b, batna_a=3, batna_b=3)
+    assert ir == [{"k": "y"}]
+
+
+def test_nash_bargain_selects_max_product():
+    # Utilities: settlement "split" gives (10, 10); "greedy_a" gives (20, 2); "greedy_b" gives (2, 20).
+    # Nash products: split = (10-0)*(10-0)=100; greedy_a = 20*2=40; greedy_b=40. Winner: split.
+    u_a = _utility_from_scalar("k", {"split": 10, "greedy_a": 20, "greedy_b": 2})
+    u_b = _utility_from_scalar("k", {"split": 10, "greedy_a": 2, "greedy_b": 20})
+    settlements = [{"k": "split"}, {"k": "greedy_a"}, {"k": "greedy_b"}]
+    result = nash_bargain(settlements, u_a, u_b, batna_a=0, batna_b=0)
+    assert result is not None
+    assert result.settlement == {"k": "split"}
+    assert result.nash_product == 100
+
+
+def test_nash_bargain_returns_none_when_ir_empty():
+    u_a = _utility_from_scalar("k", {"x": 1, "y": 2})
+    u_b = _utility_from_scalar("k", {"x": 1, "y": 2})
+    settlements = [{"k": "x"}, {"k": "y"}]
+    # Both BATNAs above max utility → IR set empty.
+    result = nash_bargain(settlements, u_a, u_b, batna_a=100, batna_b=100)
+    assert result is None
+
+
+def test_nash_bargain_flags_low_gain():
+    # A settlement whose utility gain over BATNA is less than 20% of
+    # that party's preference range should set low_gain_flag True.
+    u_a = _utility_from_scalar("k", {"win": 100, "lose": 0})
+    u_b = _utility_from_scalar("k", {"win": 100, "lose": 0})
+    settlements = [{"k": "win"}, {"k": "lose"}]
+    # Both parties BATNA = 90; gain on "win" = 10; preference range = 100 -> 10% < 20% threshold.
+    result = nash_bargain(settlements, u_a, u_b, batna_a=90, batna_b=90)
+    assert result is not None
+    assert result.low_gain_flag is True
