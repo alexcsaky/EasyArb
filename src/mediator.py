@@ -13,6 +13,8 @@ Stateful attributes set after both submissions arrive:
 """
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Callable
 
 from pydantic import BaseModel, ConfigDict
@@ -30,10 +32,13 @@ from src.nash import (
     nash_bargain,
     sensitivity_analysis,
 )
+from src.redaction import FirewallLeak, filter_rationale_text
 from src.utility import IssueDefinition, UtilityFunction, ValueMap
 
 
 MAX_PHASE2_ROUNDS = 2
+MAX_RATIONALE_RETRIES = 3
+_RATIONALE_PROMPT_PATH = Path(__file__).parent.parent / "prompts" / "mediator_rationale.md"
 
 
 InterestResolver = Callable[["Candidate"], dict[Party, dict]]
@@ -47,6 +52,19 @@ class DecisionRecord(BaseModel):
     ir_size: int
     pareto_ir_size: int
     phase2_rounds_used: int = 0
+
+
+class IssueRationale(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    issue_name: str
+    rationale: str
+
+
+class Rationale(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    settlement_summary: str
+    why_this: str
+    issue_rationales: list[IssueRationale]
 
 
 def _utility_from_dump(dump: dict) -> UtilityFunction:
@@ -227,3 +245,61 @@ class Mediator:
 
         self._phase2_rounds_used += 1
         return self.run_phase_1()
+
+    def generate_rationale(
+        self,
+        client: RoleClient,
+        decision_record: DecisionRecord,
+        private_numerics_pence: list[int],
+        private_strings: list[str],
+    ) -> Rationale:
+        prompt = _RATIONALE_PROMPT_PATH.read_text(encoding="utf-8")
+        summary = {
+            "settlement": decision_record.nash_result.settlement if decision_record.nash_result else None,
+            "ir_size": decision_record.ir_size,
+            "pareto_ir_size": decision_record.pareto_ir_size,
+        }
+        numerics_neg = list(private_numerics_pence)
+        strings_neg = list(private_strings)
+
+        last_error: Exception | None = None
+        for attempt in range(MAX_RATIONALE_RETRIES):
+            filled = (
+                prompt
+                .replace("{{decision_summary_json}}", json.dumps(summary))
+                .replace("{{negation_numerics}}", json.dumps([n / 100 for n in numerics_neg]))
+                .replace("{{negation_strings}}", json.dumps(strings_neg))
+            )
+            response = client.anthropic.messages.create(
+                model="claude-opus-4-7",
+                max_tokens=2048,
+                system=client.system_prompt_base,
+                messages=[{"role": "user", "content": filled}],
+                temperature=0.2,
+            )
+            text = response.content[0].text
+            try:
+                data = json.loads(text)
+                rationale = Rationale(**data)
+            except Exception as e:
+                last_error = e
+                continue
+            # Scan every free-text field through the filter.
+            try:
+                filter_rationale_text(
+                    rationale.settlement_summary + " " + rationale.why_this + " " +
+                    " ".join(ir.rationale for ir in rationale.issue_rationales),
+                    private_numerics_pence=numerics_neg,
+                    private_strings=strings_neg,
+                )
+                return rationale
+            except FirewallLeak as e:
+                last_error = e
+                # Addendum D4 L3: each retry augments the negation list with
+                # the specific offending substring(s) from the prior attempt.
+                if e.numeric_pence is not None and e.numeric_pence not in numerics_neg:
+                    numerics_neg.append(e.numeric_pence)
+                if e.string is not None and e.string not in strings_neg:
+                    strings_neg.append(e.string)
+                continue
+        raise last_error if last_error else RuntimeError("Rationale failed for unknown reason")

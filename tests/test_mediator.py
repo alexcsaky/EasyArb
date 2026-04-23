@@ -175,3 +175,107 @@ def test_mediator_phase_2_round_cap_raises_on_third_call(pence):
     client3 = _fake_mediator_client_returning(empty)
     with pytest.raises(RuntimeError, match="cap reached"):
         m.run_phase_2(expansion_client=client3, interest_resolver=none_interested)
+
+
+# ---------------------------------------------------------------------------
+# Rationale generation tests
+# ---------------------------------------------------------------------------
+import json
+
+
+def _fake_mediator_rationale_client(replies: list[str]) -> RoleClient:
+    fake = MagicMock()
+    fake.messages.create.side_effect = [
+        MagicMock(content=[MagicMock(text=text)]) for text in replies
+    ]
+    return RoleClient(role=Role.MEDIATOR, anthropic=fake, system_prompt_base="x")
+
+
+def test_mediator_generates_clean_rationale(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A,
+        utility_json=_simple_utility_dump("x", pence(100)),
+        batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B,
+        utility_json=_simple_utility_dump("x", pence(100)),
+        batna_pence=0,
+    ))
+    record = m.run_phase_1()
+    rationale_json = json.dumps({
+        "settlement_summary": "Both parties agree on the 'x' outcome for issue k.",
+        "why_this": "Mutual benefit over BATNA.",
+        "issue_rationales": [{"issue_name": "k", "rationale": "Both parties valued x."}],
+    })
+    client = _fake_mediator_rationale_client([rationale_json])
+    rationale = m.generate_rationale(
+        client=client,
+        decision_record=record,
+        private_numerics_pence=[],
+        private_strings=[],
+    )
+    assert rationale.settlement_summary.startswith("Both parties")
+
+
+def test_mediator_retries_rationale_on_leak(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A,
+        utility_json=_simple_utility_dump("x", pence(100)),
+        batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B,
+        utility_json=_simple_utility_dump("x", pence(100)),
+        batna_pence=0,
+    ))
+    record = m.run_phase_1()
+    leaking = json.dumps({
+        "settlement_summary": "The amount 8500 matched both parties' comfort.",
+        "why_this": "...",
+        "issue_rationales": [],
+    })
+    clean = json.dumps({
+        "settlement_summary": "The amount sits within both parties' ranges.",
+        "why_this": "...",
+        "issue_rationales": [],
+    })
+    client = _fake_mediator_rationale_client([leaking, clean])
+    rationale = m.generate_rationale(
+        client=client,
+        decision_record=record,
+        private_numerics_pence=[850000],
+        private_strings=[],
+    )
+    assert "8500" not in rationale.settlement_summary
+    assert client.anthropic.messages.create.call_count == 2
+
+
+def test_mediator_raises_after_three_rationale_leaks(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A,
+        utility_json=_simple_utility_dump("x", pence(100)),
+        batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B,
+        utility_json=_simple_utility_dump("x", pence(100)),
+        batna_pence=0,
+    ))
+    record = m.run_phase_1()
+    leaking = json.dumps({
+        "settlement_summary": "The amount 8500.",
+        "why_this": "...",
+        "issue_rationales": [],
+    })
+    client = _fake_mediator_rationale_client([leaking, leaking, leaking])
+    with pytest.raises(Exception):  # FirewallLeak expected
+        m.generate_rationale(
+            client=client,
+            decision_record=record,
+            private_numerics_pence=[850000],
+            private_strings=[],
+        )
