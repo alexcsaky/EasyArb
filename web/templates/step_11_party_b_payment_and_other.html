@@ -1,0 +1,39 @@
+{% extends "layout.html" %}
+{% block title %}EasyArb — Party B preferences{% endblock %}
+{% block role_badge %}{% include "partials/role_badge.html" %}{% endblock %}
+{% block progress_bar %}{% include "partials/progress_bar.html" %}{% endblock %}
+{% block content %}
+  <h1 class="text-2xl font-semibold mb-4">Party B preferences</h1>
+  <form method="post" action="/step/11">
+    {% with name="preferred_payment_pounds", label="Preferred payment amount (£)", kind="number",
+            value=(draft.preferred_payment_pence // 100) if draft.preferred_payment_pence else "" %}
+      {% include "partials/form_field.html" %}
+    {% endwith %}
+    {% with name="walkaway_payment_pounds", label="Walk-away amount (£)", kind="number",
+            value=(draft.walkaway_payment_pence // 100) if draft.walkaway_payment_pence else "" %}
+      {% include "partials/form_field.html" %}
+    {% endwith %}
+    {% with name="payment_rationale", label="Why this figure?", kind="textarea",
+            value=draft.payment_rationale or "" %}
+      {% include "partials/form_field.html" %}
+    {% endwith %}
+    {% with name="timeline_preference", label="When to pay by", kind="select",
+            options=[{"value":"immediate","label":"Immediate"},{"value":"30d","label":"30 days"},{"value":"60d","label":"60 days"},{"value":"90d","label":"90 days"}],
+            value=draft.timeline_preference or "90d" %}
+      {% include "partials/form_field.html" %}
+    {% endwith %}
+    {% with name="worth_timeline_pounds", label="Worth of preferred timeline (£)", kind="number",
+            value=(draft.worth_timeline_pence // 100) %}{% include "partials/form_field.html" %}{% endwith %}
+    {% with name="interest_preference", label="Interest treatment", kind="select",
+            options=[{"value":"none","label":"None"},{"value":"statutory","label":"Statutory"},{"value":"negotiated","label":"Negotiated"}],
+            value=draft.interest_preference or "none" %}{% include "partials/form_field.html" %}{% endwith %}
+    {% with name="worth_interest_pounds", label="Worth of preferred interest (£)", kind="number",
+            value=(draft.worth_interest_pence // 100) %}{% include "partials/form_field.html" %}{% endwith %}
+    {% with name="written_release_preference", label="Written release of claims", kind="select",
+            options=[{"value":"yes","label":"Yes"},{"value":"no","label":"No"}],
+            value=draft.written_release_preference or "yes" %}{% include "partials/form_field.html" %}{% endwith %}
+    {% with name="worth_release_pounds", label="Worth of preferred release (£)", kind="number",
+            value=(draft.worth_release_pence // 100) %}{% include "partials/form_field.html" %}{% endwith %}
+    <button type="submit" class="rounded-md bg-sky-600 text-white px-4 py-2 font-medium hover:bg-sky-700">Continue</button>
+  </form>
+{% endblock %}

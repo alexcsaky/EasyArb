@@ -24,3 +24,22 @@ def test_autofill_party_a_populates_and_redirects(client: TestClient):
     r4 = client.get("/step/4")
     # Walk-away should be populated (8500 from canonical persona).
     assert "8500" in r4.text
+
+
+def test_autofill_party_b_only_after_seal(client: TestClient):
+    _seed_context(client)
+    client.get("/step/3")
+    # Before seal, autofill_party_b must NOT populate party_b and must
+    # redirect without landing on /step/11.
+    r_pre = client.post("/autofill/party_b", follow_redirects=False)
+    assert r_pre.status_code == 303
+    assert not r_pre.headers["location"].endswith("/step/11")
+    # After seal, autofill_party_b works.
+    client.post("/autofill/party_a")
+    client.post("/step/9/seal")
+    r_post = client.post("/autofill/party_b", follow_redirects=False)
+    assert r_post.status_code == 303
+    assert r_post.headers["location"].endswith("/step/11")
+    r11 = client.get("/step/11")
+    # Canonical party B preferred payment is 6000.
+    assert "6000" in r11.text

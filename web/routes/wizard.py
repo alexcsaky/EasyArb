@@ -5,7 +5,7 @@ from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import ValidationError as _ValidationError
 
-from web.demo_data import PARTY_A_AUTOFILL
+from web.demo_data import PARTY_A_AUTOFILL, PARTY_B_AUTOFILL
 from web.state import (
     DisputeContext,
     PartyInputs,
@@ -483,6 +483,177 @@ async def step_10_get(request: Request):
 @router.post("/step/10/advance")
 async def step_10_advance(request: Request):
     session, is_new = _session_from_request(request)
+    session.current_step = 11
+    redir = RedirectResponse(url="/step/11", status_code=303)
+    _set_cookie_if_new(redir, session, is_new)
+    return redir
+
+
+# ---------------------------------------------------------------------------
+# Screen 11 — Party B payment + other issues (combined form)
+# ---------------------------------------------------------------------------
+
+
+def _render_party_b_payment(request: Request, session: WizardSession):
+    templates = request.app.state.templates
+    return templates.TemplateResponse(
+        request,
+        "step_11_party_b_payment_and_other.html",
+        {
+            "current_step": 11, "total_steps": 14,
+            "active_role": session.active_role, "draft": session.party_b_draft,
+        },
+    )
+
+
+@router.get("/step/11", response_class=HTMLResponse)
+async def step_11_get(request: Request):
+    session, is_new = _session_from_request(request)
+    if session.active_role != "party_b":
+        redir = RedirectResponse(url=f"/step/{session.current_step}", status_code=303)
+        _set_cookie_if_new(redir, session, is_new)
+        return redir
+    rendered = _render_party_b_payment(request, session)
+    _set_cookie_if_new(rendered, session, is_new)
+    return rendered
+
+
+@router.post("/step/11")
+async def step_11_post(
+    request: Request,
+    preferred_payment_pounds: str = Form(...),
+    walkaway_payment_pounds: str = Form(...),
+    payment_rationale: str = Form(""),
+    timeline_preference: str = Form(...),
+    interest_preference: str = Form(...),
+    written_release_preference: str = Form(...),
+    worth_timeline_pounds: str = Form("0"),
+    worth_interest_pounds: str = Form("0"),
+    worth_release_pounds: str = Form("0"),
+):
+    session, is_new = _session_from_request(request)
+    try:
+        d = session.party_b_draft
+        d.preferred_payment_pence = int(float(preferred_payment_pounds) * 100)
+        d.walkaway_payment_pence = int(float(walkaway_payment_pounds) * 100)
+        d.payment_rationale = payment_rationale.strip() or None
+        d.timeline_preference = timeline_preference
+        d.interest_preference = interest_preference
+        d.written_release_preference = written_release_preference
+        d.worth_timeline_pence = int(float(worth_timeline_pounds) * 100)
+        d.worth_interest_pence = int(float(worth_interest_pounds) * 100)
+        d.worth_release_pence = int(float(worth_release_pounds) * 100)
+    except ValueError:
+        rendered = _render_party_b_payment(request, session)
+        _set_cookie_if_new(rendered, session, is_new)
+        return rendered
+    session.current_step = 12
+    redir = RedirectResponse(url="/step/12", status_code=303)
+    _set_cookie_if_new(redir, session, is_new)
+    return redir
+
+
+# ---------------------------------------------------------------------------
+# Screen 12 — Party B BATNA
+# ---------------------------------------------------------------------------
+
+
+def _render_party_b_batna(request: Request, session: WizardSession, error: str | None = None, status: int = 200):
+    templates = request.app.state.templates
+    return templates.TemplateResponse(
+        request,
+        "step_12_party_b_batna.html",
+        {
+            "current_step": 12, "total_steps": 14,
+            "active_role": session.active_role, "draft": session.party_b_draft,
+            "error": error,
+        },
+        status_code=status,
+    )
+
+
+@router.get("/step/12", response_class=HTMLResponse)
+async def step_12_get(request: Request):
+    session, is_new = _session_from_request(request)
+    if session.active_role != "party_b":
+        redir = RedirectResponse(url=f"/step/{session.current_step}", status_code=303)
+        _set_cookie_if_new(redir, session, is_new)
+        return redir
+    rendered = _render_party_b_batna(request, session)
+    _set_cookie_if_new(rendered, session, is_new)
+    return rendered
+
+
+@router.post("/step/12")
+async def step_12_post(
+    request: Request,
+    batna_escalation: str = Form(...),
+    batna_cost_pounds: str = Form(...),
+    batna_duration_months: str = Form(...),
+    batna_p_success: str = Form(...),
+    batna_p_collection: str = Form(...),
+):
+    session, is_new = _session_from_request(request)
+    try:
+        p_s = float(batna_p_success)
+        p_c = float(batna_p_collection)
+        if not (0.0 <= p_s <= 1.0 and 0.0 <= p_c <= 1.0):
+            raise ValueError("probability out of range")
+        d = session.party_b_draft
+        d.batna_escalation = batna_escalation
+        d.batna_cost_pence = int(float(batna_cost_pounds) * 100)
+        d.batna_duration_months = int(float(batna_duration_months))
+        d.batna_p_success = p_s
+        d.batna_p_collection = p_c
+    except ValueError:
+        rendered = _render_party_b_batna(request, session, error="Invalid BATNA input.", status=400)
+        _set_cookie_if_new(rendered, session, is_new)
+        return rendered
+    session.current_step = 13
+    redir = RedirectResponse(url="/step/13", status_code=303)
+    _set_cookie_if_new(redir, session, is_new)
+    return redir
+
+
+# ---------------------------------------------------------------------------
+# Screen 13 — Party B review (seal/confirm POST lives in mediate.py, Chunk 5)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/step/13", response_class=HTMLResponse)
+async def step_13_get(request: Request):
+    session, is_new = _session_from_request(request)
+    if session.active_role != "party_b":
+        redir = RedirectResponse(url=f"/step/{session.current_step}", status_code=303)
+        _set_cookie_if_new(redir, session, is_new)
+        return redir
+    templates = request.app.state.templates
+    rendered = templates.TemplateResponse(
+        request,
+        "step_13_party_b_review_and_seal.html",
+        {
+            "current_step": 13, "total_steps": 14,
+            "active_role": session.active_role, "draft": session.party_b_draft,
+        },
+    )
+    _set_cookie_if_new(rendered, session, is_new)
+    return rendered
+
+
+# ---------------------------------------------------------------------------
+# Party B autofill endpoint
+# ---------------------------------------------------------------------------
+
+
+@router.post("/autofill/party_b")
+async def autofill_party_b(request: Request):
+    session, is_new = _session_from_request(request)
+    if session.active_role != "party_b":
+        # Only valid post-seal; before seal, return to current step.
+        redir = RedirectResponse(url=f"/step/{session.current_step}", status_code=303)
+        _set_cookie_if_new(redir, session, is_new)
+        return redir
+    session.party_b_draft = PartyInputs(**PARTY_B_AUTOFILL)
     session.current_step = 11
     redir = RedirectResponse(url="/step/11", status_code=303)
     _set_cookie_if_new(redir, session, is_new)
