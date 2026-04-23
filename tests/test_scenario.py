@@ -50,3 +50,33 @@ def test_scripted_backend_responds_to_all_core_intents():
             reply = principal.respond("q", intent)
             assert isinstance(reply, str)
             assert reply  # non-empty
+
+
+# ---------------------------------------------------------------------------
+# E2E runner test
+# ---------------------------------------------------------------------------
+from pathlib import Path
+from unittest.mock import MagicMock
+
+
+def test_scripted_e2e_run_produces_settlement(tmp_path, monkeypatch):
+    """End-to-end: scripted principals → settlement doc, with mocked LLMs for mediator calls."""
+    from src.runner import run_scripted_session
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+
+    def fake_mediator_client():
+        m = MagicMock()
+        m.messages.create.return_value = MagicMock(
+            content=[MagicMock(text='{"settlement_summary": "Both parties agree on mutually acceptable terms.", "why_this": "Mutual benefit.", "issue_rationales": []}')]
+        )
+        return m
+
+    settlement_md = run_scripted_session(
+        scenario_module_name="scenarios.sme_payment",
+        session_id="e2e-test",
+        base_dir=tmp_path,
+        mediator_anthropic_factory=fake_mediator_client,
+    )
+    assert "SETTLEMENT AGREEMENT" in settlement_md
+    assert (tmp_path / "e2e-test" / "session.json").exists()
