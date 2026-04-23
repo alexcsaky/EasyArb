@@ -335,3 +335,53 @@ async def step_6_post(
     redir = RedirectResponse(url="/step/7", status_code=303)
     _set_cookie_if_new(redir, session, is_new)
     return redir
+
+
+# ---------------------------------------------------------------------------
+# Screens 7, 8 — Party A review + confirm-and-seal
+# ---------------------------------------------------------------------------
+
+
+@router.get("/step/7", response_class=HTMLResponse)
+async def step_7_get(request: Request):
+    session, is_new = _session_from_request(request)
+    if session.active_role in ("party_b", "sealed"):
+        return RedirectResponse(url="/step/9", status_code=303)
+    templates = request.app.state.templates
+    rendered = templates.TemplateResponse(
+        request,
+        "step_07_party_a_review.html",
+        {
+            "current_step": 7, "total_steps": 14,
+            "active_role": session.active_role, "draft": session.party_a_draft,
+        },
+    )
+    _set_cookie_if_new(rendered, session, is_new)
+    return rendered
+
+
+@router.post("/step/7/advance")
+async def step_7_advance(request: Request):
+    session, is_new = _session_from_request(request)
+    session.current_step = 8
+    redir = RedirectResponse(url="/step/8", status_code=303)
+    _set_cookie_if_new(redir, session, is_new)
+    return redir
+
+
+@router.get("/step/8", response_class=HTMLResponse)
+async def step_8_get(request: Request):
+    session, is_new = _session_from_request(request)
+    if session.active_role in ("party_b", "sealed"):
+        return RedirectResponse(url="/step/9", status_code=303)
+    templates = request.app.state.templates
+    rendered = templates.TemplateResponse(
+        request,
+        "step_08_party_a_confirm.html",
+        {
+            "current_step": 8, "total_steps": 14,
+            "active_role": session.active_role,
+        },
+    )
+    _set_cookie_if_new(rendered, session, is_new)
+    return rendered
