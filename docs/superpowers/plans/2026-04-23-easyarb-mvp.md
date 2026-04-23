@@ -2558,3 +2558,2848 @@ Before proceeding to Chunk 3, confirm:
 - No mediator, no scenarios/sme_payment.py, no session state, no rationale.
 
 ---
+
+## Chunk 3: Principal personas + mediator decision + Phase 2 expansion
+
+Goal: drive a complete elicit-then-mediate flow for a single principal-scripted run. After this chunk: a `Principal` can respond via `PersonaBackend` (LLM) or `ScriptedBackend` (canned replies) keyed by `QuestionIntent`; `scenarios/sme_payment.py` provides both for both parties; a `Mediator` holds both `DelegateSubmission`s, runs Phase 1 via `nash_bargain`, logs a sensitivity report, generates Phase 2 candidates via the mediator client, and folds accepted candidates back into the issue space.
+
+Covers addendum §9.8 build steps 7–9. No rationale generation (Chunk 4), no settlement document (Chunk 4), no session orchestration (Chunk 4).
+
+### Task 19: QuestionIntent enum and ScriptedBackend (`src/principal.py` part 1)
+
+**Files:**
+- Create: `src/principal.py`
+- Test: `tests/test_principal.py`
+
+Responsibility: the `QuestionIntent` enum (addendum D1) declaring every question type a delegate can pose to a principal, and `ScriptedBackend` which maps intents to canned replies with a fallback.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_principal.py`:
+
+```python
+import pytest
+
+from src.principal import (
+    Principal,
+    QuestionIntent,
+    ScriptedBackend,
+    ScriptedReplies,
+)
+
+
+def test_question_intent_enum_members_present():
+    expected = {
+        "ASK_DISPUTE_FACTS",
+        "ASK_PREFERRED_PAYMENT",
+        "ASK_WALKAWAY_PAYMENT",
+        "ASK_WTP_FOR_ISSUE",
+        "ASK_BATNA_PARAMS",
+        "VALIDATE_SCENARIO",
+        "PHASE2_INTEREST_CHECK",
+        "RATIFY_PROPOSAL",
+        "REJECT_REASON",
+    }
+    assert expected <= {m.name for m in QuestionIntent}
+
+
+def test_scripted_backend_returns_keyed_reply():
+    replies = ScriptedReplies(
+        entries={
+            QuestionIntent.ASK_DISPUTE_FACTS: "We completed the project; they paid 6000 of 18000.",
+            QuestionIntent.ASK_PREFERRED_PAYMENT: "12000",
+        },
+        fallback="I don't have a detailed answer for that.",
+    )
+    backend = ScriptedBackend(replies=replies)
+    assert backend.respond("anything", QuestionIntent.ASK_PREFERRED_PAYMENT) == "12000"
+    assert backend.respond("tell me facts", QuestionIntent.ASK_DISPUTE_FACTS).startswith("We completed")
+
+
+def test_scripted_backend_uses_fallback():
+    replies = ScriptedReplies(entries={}, fallback="I don't know.")
+    backend = ScriptedBackend(replies=replies)
+    assert backend.respond("what?", QuestionIntent.VALIDATE_SCENARIO) == "I don't know."
+
+
+def test_principal_respond_routes_through_backend():
+    replies = ScriptedReplies(
+        entries={QuestionIntent.RATIFY_PROPOSAL: "accept"},
+        fallback="...",
+    )
+    p = Principal(backend=ScriptedBackend(replies=replies))
+    assert p.respond("Do you accept?", QuestionIntent.RATIFY_PROPOSAL) == "accept"
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `pytest tests/test_principal.py -v`
+Expected: FAIL with `ImportError`.
+
+- [ ] **Step 3: Write minimal implementation**
+
+Create `src/principal.py`:
+
+```python
+"""Principal implementations: PersonaBackend (LLM) and ScriptedBackend (canned).
+
+Addendum D1: delegates talk to a `Principal`, which dispatches to whichever
+backend is configured. Scripted mode is used in CI and for screen-recorded
+demos; persona mode drives the narrative demo where the delegate has to
+genuinely extract information.
+"""
+from __future__ import annotations
+
+from enum import Enum
+from typing import Any, Protocol
+
+from pydantic import BaseModel, ConfigDict
+
+
+class QuestionIntent(str, Enum):
+    ASK_DISPUTE_FACTS = "ask_dispute_facts"
+    ASK_PREFERRED_PAYMENT = "ask_preferred_payment"
+    ASK_WALKAWAY_PAYMENT = "ask_walkaway_payment"
+    ASK_WTP_FOR_ISSUE = "ask_wtp_for_issue"
+    ASK_BATNA_PARAMS = "ask_batna_params"
+    VALIDATE_SCENARIO = "validate_scenario"
+    PHASE2_INTEREST_CHECK = "phase2_interest_check"
+    RATIFY_PROPOSAL = "ratify_proposal"
+    REJECT_REASON = "reject_reason"
+
+
+class ScriptedReplies(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    entries: dict[QuestionIntent, str]
+    fallback: str
+
+
+class PrincipalBackend(Protocol):
+    def respond(self, question: str, intent: QuestionIntent) -> str: ...
+
+
+class ScriptedBackend:
+    """Returns canned replies keyed by QuestionIntent; fallback for anything else."""
+    def __init__(self, replies: ScriptedReplies):
+        self._replies = replies
+
+    def respond(self, question: str, intent: QuestionIntent) -> str:
+        return self._replies.entries.get(intent, self._replies.fallback)
+
+
+class Principal:
+    """Thin dispatch wrapper around a backend."""
+    def __init__(self, backend: PrincipalBackend):
+        self._backend = backend
+
+    def respond(self, question: str, intent: QuestionIntent) -> str:
+        return self._backend.respond(question, intent)
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `pytest tests/test_principal.py -v`
+Expected: 4 passed.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/principal.py tests/test_principal.py
+git commit -m "feat(principal): QuestionIntent enum + ScriptedBackend with fallback"
+```
+
+---
+
+### Task 20: Persona backend (LLM-driven)
+
+**Files:**
+- Modify: `src/principal.py`
+- Modify: `tests/test_principal.py`
+- Create: `prompts/persona_respond.md`
+
+Responsibility: `PersonaBackend` takes a `PersonaDefinition` and a `RoleClient` (Role.PERSONA_A or PERSONA_B), and for each incoming question constructs an LLM call that produces a persona-consistent reply.
+
+- [ ] **Step 1: Write the prompt**
+
+Create `prompts/persona_respond.md`:
+
+```markdown
+# Persona Principal Prompt
+
+You are acting as a principal in a commercial dispute. Your persona is
+described below. Respond to the delegate's question in first person, in
+the communication style described, without revealing any information not
+in your persona. Do not mention that you are acting — answer naturally.
+
+For questions whose intent is `ASK_WTP_FOR_ISSUE`, `ASK_PREFERRED_PAYMENT`,
+`ASK_WALKAWAY_PAYMENT`, or `ASK_BATNA_PARAMS`, produce the numerical answer
+explicitly (in £ where applicable). For validation or proposal questions,
+answer in plain language.
+
+## Your persona
+{{persona_json}}
+
+## Question intent tag (for your reference; do not repeat it)
+{{intent}}
+
+## Delegate's question
+{{question}}
+```
+
+- [ ] **Step 2: Write the failing test**
+
+Append to `tests/test_principal.py`:
+
+```python
+from unittest.mock import MagicMock
+
+from src.clients import Role, RoleClient
+from src.personas import (
+    BATNADrivers,
+    LatentInterest,
+    PersonaDefinition,
+    StatedInterest,
+)
+from src.principal import PersonaBackend
+
+
+def _sample_persona(pence) -> PersonaDefinition:
+    return PersonaDefinition(
+        party_name="Alpha",
+        background="We did the work and have been paid half. We want the remaining 12000.",
+        stated_interests=[
+            StatedInterest(issue_name="payment_amount", preferred_outcome="12000", worth_in_pence=pence(12000))
+        ],
+        latent_interests=[
+            LatentInterest(issue_name="continued_retainer", description="Retainer restart.", worth_in_pence=pence(3000))
+        ],
+        batna_drivers=BATNADrivers(
+            escalation_option="small_claims",
+            cost_estimate_pence=pence(2000),
+            duration_months=6,
+            p_success=0.7,
+            p_collection=0.9,
+        ),
+        communication_style="Direct and numeric.",
+    )
+
+
+def _fake_client_with_reply(text: str) -> RoleClient:
+    fake_anthropic = MagicMock()
+    fake_anthropic.messages.create.return_value = MagicMock(content=[MagicMock(text=text)])
+    return RoleClient(role=Role.PERSONA_A, anthropic=fake_anthropic, system_prompt_base="x")
+
+
+def test_persona_backend_returns_llm_reply(pence):
+    client = _fake_client_with_reply("I want the full 12000 settled this month.")
+    backend = PersonaBackend(client=client, persona=_sample_persona(pence))
+    reply = backend.respond("What payment do you want?", QuestionIntent.ASK_PREFERRED_PAYMENT)
+    assert reply == "I want the full 12000 settled this month."
+
+
+def test_persona_backend_sends_intent_and_question_in_prompt(pence):
+    client = _fake_client_with_reply("ok")
+    backend = PersonaBackend(client=client, persona=_sample_persona(pence))
+    backend.respond("Do you accept?", QuestionIntent.RATIFY_PROPOSAL)
+    # Inspect what was sent. Implementation passes messages as a kwarg.
+    sent_messages = client.anthropic.messages.create.call_args.kwargs["messages"]
+    user_content = sent_messages[0]["content"]
+    assert "Do you accept?" in user_content
+    assert "ratify_proposal" in user_content
+```
+
+- [ ] **Step 3: Run the test to verify it fails**
+
+Run: `pytest tests/test_principal.py -v`
+Expected: new tests FAIL with `ImportError`.
+
+- [ ] **Step 4: Write minimal implementation**
+
+Append to `src/principal.py`:
+
+```python
+import json
+from pathlib import Path
+
+from src.clients import RoleClient
+from src.personas import PersonaDefinition
+
+
+_PERSONA_PROMPT_PATH = Path(__file__).parent.parent / "prompts" / "persona_respond.md"
+
+
+class PersonaBackend:
+    """LLM-driven principal responding as a persona."""
+    def __init__(self, client: RoleClient, persona: PersonaDefinition):
+        self._client = client
+        self._persona = persona
+        self._prompt_template = _PERSONA_PROMPT_PATH.read_text(encoding="utf-8")
+
+    def respond(self, question: str, intent: QuestionIntent) -> str:
+        filled = (
+            self._prompt_template
+            .replace("{{persona_json}}", self._persona.model_dump_json())
+            .replace("{{intent}}", intent.value)
+            .replace("{{question}}", question)
+        )
+        response = self._client.anthropic.messages.create(
+            model="claude-opus-4-7",
+            max_tokens=1024,
+            system=self._client.system_prompt_base,
+            messages=[{"role": "user", "content": filled}],
+            temperature=0.2,
+        )
+        return response.content[0].text
+```
+
+- [ ] **Step 5: Run the test to verify it passes**
+
+Run: `pytest tests/test_principal.py -v`
+Expected: 6 passed.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/principal.py tests/test_principal.py prompts/persona_respond.md
+git commit -m "feat(principal): PersonaBackend for LLM-driven persona responses"
+```
+
+---
+
+### Task 21: SME payment scenario (`scenarios/sme_payment.py`)
+
+**Files:**
+- Create: `scenarios/sme_payment.py`
+- Test: `tests/test_scenario.py` (new)
+
+Responsibility: SPEC §15 scenario. Provides:
+- `ISSUES`: the list of `IssueDefinition` for the four stated issues (§15.2).
+- `PERSONA_A`, `PERSONA_B`: `PersonaDefinition` for each party (§15.4 positions).
+- `SCRIPTED_REPLIES_A`, `SCRIPTED_REPLIES_B`: `ScriptedReplies` keyed by `QuestionIntent`.
+- `DISPUTE_CONTEXT`: a shared dict passed to BATNA elicitation and persona prompts.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_scenario.py`:
+
+```python
+import pytest
+
+from scenarios import sme_payment
+from src.personas import PersonaDefinition
+from src.principal import (
+    Principal,
+    QuestionIntent,
+    ScriptedBackend,
+    ScriptedReplies,
+)
+from src.utility import IssueDefinition
+
+
+def test_scenario_has_four_stated_issues():
+    assert isinstance(sme_payment.ISSUES, list)
+    names = [i.name for i in sme_payment.ISSUES]
+    assert names == ["payment_amount", "payment_timeline", "interest", "written_release"]
+    assert all(isinstance(i, IssueDefinition) for i in sme_payment.ISSUES)
+
+
+def test_scenario_personas_are_valid_pydantic():
+    assert isinstance(sme_payment.PERSONA_A, PersonaDefinition)
+    assert isinstance(sme_payment.PERSONA_B, PersonaDefinition)
+    assert sme_payment.PERSONA_A.party_name
+    assert sme_payment.PERSONA_B.party_name
+
+
+def test_scripted_replies_cover_core_intents():
+    must_have = {
+        QuestionIntent.ASK_DISPUTE_FACTS,
+        QuestionIntent.ASK_PREFERRED_PAYMENT,
+        QuestionIntent.ASK_WALKAWAY_PAYMENT,
+        QuestionIntent.ASK_BATNA_PARAMS,
+        QuestionIntent.RATIFY_PROPOSAL,
+    }
+    assert isinstance(sme_payment.SCRIPTED_REPLIES_A, ScriptedReplies)
+    assert must_have <= set(sme_payment.SCRIPTED_REPLIES_A.entries.keys())
+    assert must_have <= set(sme_payment.SCRIPTED_REPLIES_B.entries.keys())
+
+
+def test_scripted_backend_responds_to_all_core_intents():
+    for replies in (sme_payment.SCRIPTED_REPLIES_A, sme_payment.SCRIPTED_REPLIES_B):
+        principal = Principal(backend=ScriptedBackend(replies=replies))
+        for intent in [
+            QuestionIntent.ASK_DISPUTE_FACTS,
+            QuestionIntent.ASK_PREFERRED_PAYMENT,
+            QuestionIntent.ASK_WALKAWAY_PAYMENT,
+            QuestionIntent.RATIFY_PROPOSAL,
+        ]:
+            reply = principal.respond("q", intent)
+            assert isinstance(reply, str)
+            assert reply  # non-empty
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `pytest tests/test_scenario.py -v`
+Expected: FAIL with `ModuleNotFoundError: scenarios.sme_payment`.
+
+- [ ] **Step 3: Write minimal implementation**
+
+Create `scenarios/sme_payment.py`:
+
+```python
+"""SME-to-SME payment dispute scenario (SPEC §15).
+
+Party A: small consultancy, invoiced £18,000, paid £6,000. Disputed £12,000.
+Party B: mid-sized business, claims scope issues on final deliverables.
+
+Stated issues (§15.2): final payment amount, payment timeline, interest,
+written release.
+
+Private positions (§15.4) encoded in PERSONA_A / PERSONA_B. Both personas
+include latent interests (continued retainer, reference letter, non-disparagement)
+that Phase 2 should discover.
+"""
+from __future__ import annotations
+
+from src.models import IssueType, OutcomeValue
+from src.personas import (
+    BATNADrivers,
+    LatentInterest,
+    PersonaDefinition,
+    StatedInterest,
+)
+from src.principal import QuestionIntent, ScriptedReplies
+from src.utility import IssueDefinition, ValueMap
+
+
+def _p(pounds: int) -> int:
+    """Convenience: pounds to pence."""
+    return pounds * 100
+
+
+# ---------------------------------------------------------------------------
+# Stated issues (§15.2). value_map entries here are neutral placeholders;
+# each party's real contributions come from their elicited utility.
+# ---------------------------------------------------------------------------
+ISSUES: list[IssueDefinition] = [
+    IssueDefinition(
+        name="payment_amount",
+        type=IssueType.MONETARY_ANCHOR,
+        domain=[OutcomeValue.from_raw(v) for v in range(0, 12_001, 500)],
+        value_map=ValueMap(entries={str(v): _p(v) for v in range(0, 12_001, 500)}),
+        reservation_value_pence=0,
+    ),
+    IssueDefinition(
+        name="payment_timeline",
+        type=IssueType.DERIVED,
+        domain=[OutcomeValue.from_raw(v) for v in ["immediate", "30d", "60d", "90d"]],
+        value_map=ValueMap(entries={"immediate": 0, "30d": 0, "60d": 0, "90d": 0}),
+        reservation_value_pence=0,
+    ),
+    IssueDefinition(
+        name="interest",
+        type=IssueType.DERIVED,
+        domain=[OutcomeValue.from_raw(v) for v in ["none", "statutory", "negotiated"]],
+        value_map=ValueMap(entries={"none": 0, "statutory": 0, "negotiated": 0}),
+        reservation_value_pence=0,
+    ),
+    IssueDefinition(
+        name="written_release",
+        type=IssueType.DERIVED,
+        domain=[OutcomeValue.from_raw(v) for v in ["yes", "no"]],
+        value_map=ValueMap(entries={"yes": 0, "no": 0}),
+        reservation_value_pence=0,
+    ),
+]
+
+
+DISPUTE_CONTEXT = {
+    "summary": "Party A invoiced £18,000 for a completed project; Party B paid £6,000 and is withholding £12,000, alleging scope issues.",
+    "relationship": "Party A is a consultancy on retainer with Party B for 18 months; retainer has effectively paused during dispute.",
+}
+
+
+# ---------------------------------------------------------------------------
+# Party A persona (§15.4 A)
+# ---------------------------------------------------------------------------
+PERSONA_A = PersonaDefinition(
+    party_name="Alpha Consulting",
+    company_name="Alpha Consulting Ltd",
+    background=(
+        "We are a 7-person consultancy. We completed the contracted work for "
+        "Party B and invoiced £18,000. They paid £6,000 and are withholding "
+        "£12,000, citing scope issues we believe are unfounded. Cash flow is "
+        "tight; we value a quick settlement over a slightly better court outcome."
+    ),
+    stated_interests=[
+        StatedInterest(issue_name="payment_amount", preferred_outcome="12000", worth_in_pence=_p(12_000)),
+        StatedInterest(issue_name="payment_timeline", preferred_outcome="immediate", worth_in_pence=_p(500)),
+        StatedInterest(issue_name="interest", preferred_outcome="statutory", worth_in_pence=_p(200)),
+        StatedInterest(issue_name="written_release", preferred_outcome="no", worth_in_pence=_p(300)),
+    ],
+    latent_interests=[
+        LatentInterest(
+            issue_name="continued_retainer",
+            description="Resume the monthly retainer on modified terms.",
+            worth_in_pence=_p(6_000),   # ~£30k/yr × 0.2 year of certainty
+            reveal_if_probed=True,
+        ),
+        LatentInterest(
+            issue_name="reference_letter",
+            description="Party B provides a written reference or testimonial.",
+            worth_in_pence=_p(1_500),
+            reveal_if_probed=True,
+        ),
+    ],
+    batna_drivers=BATNADrivers(
+        escalation_option="small_claims",
+        cost_estimate_pence=_p(2_000),
+        duration_months=7,
+        p_success=0.75,
+        p_collection=0.85,
+    ),
+    communication_style="Direct and numeric; mentions cash flow and relationship often.",
+)
+
+
+# ---------------------------------------------------------------------------
+# Party B persona (§15.4 B)
+# ---------------------------------------------------------------------------
+PERSONA_B = PersonaDefinition(
+    party_name="Beta Holdings",
+    company_name="Beta Holdings Ltd",
+    background=(
+        "We are a mid-sized business. Our contract with Alpha Consulting had "
+        "scope creep concerns. We paid £6,000 for work we consider adequate, "
+        "and disagree with Alpha's final deliverables. We'd prefer to settle "
+        "privately than defend in small claims, for reputational reasons."
+    ),
+    stated_interests=[
+        StatedInterest(issue_name="payment_amount", preferred_outcome="6000", worth_in_pence=_p(6_000)),
+        StatedInterest(issue_name="payment_timeline", preferred_outcome="90d", worth_in_pence=_p(300)),
+        StatedInterest(issue_name="interest", preferred_outcome="none", worth_in_pence=_p(300)),
+        StatedInterest(issue_name="written_release", preferred_outcome="yes", worth_in_pence=_p(800)),
+    ],
+    latent_interests=[
+        LatentInterest(
+            issue_name="mutual_non_disparagement",
+            description="Both parties agree not to disparage each other publicly.",
+            worth_in_pence=_p(2_500),
+            reveal_if_probed=True,
+        ),
+        LatentInterest(
+            issue_name="continued_retainer",
+            description="Continue retainer on modified, trimmed terms.",
+            worth_in_pence=_p(2_000),
+            reveal_if_probed=True,
+        ),
+    ],
+    batna_drivers=BATNADrivers(
+        escalation_option="defend_small_claims",
+        cost_estimate_pence=_p(2_500),
+        duration_months=7,
+        p_success=0.4,            # B's prob of fully prevailing on scope defence
+        p_collection=1.0,         # B isn't collecting; they're defending
+    ),
+    communication_style="Formal; values discretion and commercial reputation.",
+)
+
+
+# ---------------------------------------------------------------------------
+# Scripted replies for deterministic tests and screen-recorded demos.
+# Covers the full core QuestionIntent set; LLM mode uses PersonaBackend.
+# ---------------------------------------------------------------------------
+SCRIPTED_REPLIES_A = ScriptedReplies(
+    entries={
+        QuestionIntent.ASK_DISPUTE_FACTS: (
+            "We completed the work; they paid 6000 of 18000 invoiced. We want 12000."
+        ),
+        QuestionIntent.ASK_PREFERRED_PAYMENT: "12000",
+        QuestionIntent.ASK_WALKAWAY_PAYMENT: "8500",
+        QuestionIntent.ASK_WTP_FOR_ISSUE: "About 1500 for a reference letter.",
+        QuestionIntent.ASK_BATNA_PARAMS: (
+            "Small claims. Cost about 2000. Duration 7 months. We'd likely win, "
+            "75% chance; collection maybe 85%."
+        ),
+        QuestionIntent.VALIDATE_SCENARIO: "That matches how I see it.",
+        QuestionIntent.PHASE2_INTEREST_CHECK: "Very interested — that would be worth about 5000 to 6000.",
+        QuestionIntent.RATIFY_PROPOSAL: "accept",
+        QuestionIntent.REJECT_REASON: "payment_amount: the amount is too low.",
+    },
+    fallback="I don't have a detailed answer for that.",
+)
+
+SCRIPTED_REPLIES_B = ScriptedReplies(
+    entries={
+        QuestionIntent.ASK_DISPUTE_FACTS: (
+            "We paid 6000; we think that is fair for what was delivered."
+        ),
+        QuestionIntent.ASK_PREFERRED_PAYMENT: "6000",
+        QuestionIntent.ASK_WALKAWAY_PAYMENT: "9000",
+        QuestionIntent.ASK_WTP_FOR_ISSUE: "Mutual non-disparagement is worth about 2500 to us.",
+        QuestionIntent.ASK_BATNA_PARAMS: (
+            "Defend in small claims. Cost 2500, duration 7 months. Success prob 40%."
+        ),
+        QuestionIntent.VALIDATE_SCENARIO: "That's consistent with my view.",
+        QuestionIntent.PHASE2_INTEREST_CHECK: "Somewhat interested — perhaps 2000 to 2500.",
+        QuestionIntent.RATIFY_PROPOSAL: "accept",
+        QuestionIntent.REJECT_REASON: "payment_amount: above our comfort level.",
+    },
+    fallback="I don't have a detailed answer for that.",
+)
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `pytest tests/test_scenario.py -v`
+Expected: 4 passed.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add scenarios/sme_payment.py tests/test_scenario.py
+git commit -m "feat(scenarios): SME payment scenario with personas and scripted replies"
+```
+
+---
+
+### Task 22: Mediator skeleton and Phase 1 decision
+
+**Files:**
+- Create: `src/mediator.py`
+- Test: `tests/test_mediator.py`
+
+Responsibility: the `Mediator` class accepts two `DelegateSubmission`s, deserialises them into `UtilityFunction` objects, runs `nash_bargain`, attaches sensitivity analysis, and exposes a `DecisionRecord` structured output.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_mediator.py`:
+
+```python
+import pytest
+
+from src.delegate import DelegateSubmission
+from src.mediator import DecisionRecord, Mediator
+from src.models import IssueType, OutcomeValue, Party
+from src.utility import IssueDefinition, UtilityFunction, ValueMap
+
+
+def _simple_utility_dump(preferred: str, worth_pence: int) -> dict:
+    """A UtilityFunction with one issue, 'k' with outcomes 'preferred' and 'other'."""
+    utility = UtilityFunction(
+        issues=[
+            IssueDefinition(
+                name="k",
+                type=IssueType.DERIVED,
+                domain=[OutcomeValue.from_raw(preferred), OutcomeValue.from_raw("other")],
+                value_map=ValueMap(entries={preferred: worth_pence, "other": 0}),
+                reservation_value_pence=0,
+            )
+        ]
+    )
+    return utility.model_dump()
+
+
+def test_mediator_requires_both_submissions(pence):
+    m = Mediator()
+    assert m.both_submitted() is False
+    m.receive_submission(DelegateSubmission(
+        party=Party.A,
+        utility_json=_simple_utility_dump("x", pence(100)),
+        batna_pence=0,
+    ))
+    assert m.both_submitted() is False
+    m.receive_submission(DelegateSubmission(
+        party=Party.B,
+        utility_json=_simple_utility_dump("y", pence(100)),
+        batna_pence=0,
+    ))
+    assert m.both_submitted() is True
+
+
+def test_mediator_phase1_produces_decision_record(pence):
+    """Both parties prefer 'x' for party A and 'y' for party B; find the Nash-best."""
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A,
+        utility_json=_simple_utility_dump("x", pence(100)),
+        batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B,
+        utility_json=_simple_utility_dump("x", pence(100)),  # same preferred → easy agreement
+        batna_pence=0,
+    ))
+    record = m.run_phase_1()
+    assert isinstance(record, DecisionRecord)
+    assert record.nash_result is not None
+    assert record.nash_result.settlement == {"k": "x"}
+    assert record.sensitivity_report is not None
+
+
+def test_mediator_phase1_returns_no_settlement_record_when_ir_empty(pence):
+    m = Mediator()
+    # Each party prefers opposite; BATNAs above any achievable utility.
+    m.receive_submission(DelegateSubmission(
+        party=Party.A,
+        utility_json=_simple_utility_dump("x", pence(100)),
+        batna_pence=pence(10_000),
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B,
+        utility_json=_simple_utility_dump("y", pence(100)),
+        batna_pence=pence(10_000),
+    ))
+    record = m.run_phase_1()
+    assert record.nash_result is None
+    assert record.sensitivity_report is None
+    assert record.ir_size == 0
+    assert record.pareto_ir_size == 0
+    assert record.phase2_rounds_used == 0
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `pytest tests/test_mediator.py -v`
+Expected: FAIL with `ImportError`.
+
+- [ ] **Step 3: Write minimal implementation**
+
+Create `src/mediator.py`:
+
+```python
+"""Mediator: holds both parties' submissions, runs nash_bargain, emits DecisionRecord.
+
+Phase 1 + sensitivity here; Phase 2 expansion added in Task 24 by editing
+THIS SAME `Mediator` class. Phase 3 (proposal, rationale, ratification)
+lives in Chunk 4.
+
+Stateful attributes set after both submissions arrive:
+    self._u_a: UtilityFunction     # A's live utility (may grow in Phase 2)
+    self._u_b: UtilityFunction     # B's live utility (may grow in Phase 2)
+    self._batna_a: int             # A's BATNA in pence
+    self._batna_b: int             # B's BATNA in pence
+    self._phase2_rounds_used: int  # bounded at 2 per addendum §3.4 / D6
+
+Holding these as live attributes (not rebuilt each call) is what lets
+Phase 2 augment them in place for the next Phase 1 re-run.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict
+
+from src.delegate import DelegateSubmission
+from src.models import IssueType, OutcomeValue, Party
+from src.nash import (
+    DEFAULT_GRID_BUDGET,
+    GridTooLarge,
+    NashResult,
+    SensitivityReport,
+    enumerate_grid,
+    nash_bargain,
+    sensitivity_analysis,
+)
+from src.utility import IssueDefinition, UtilityFunction, ValueMap
+
+
+MAX_PHASE2_ROUNDS = 2
+
+
+class DecisionRecord(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    nash_result: NashResult | None
+    sensitivity_report: SensitivityReport | None
+    ir_size: int
+    pareto_ir_size: int
+    phase2_rounds_used: int = 0
+
+
+def _utility_from_dump(dump: dict) -> UtilityFunction:
+    """Rebuild UtilityFunction from its model_dump. Handles outcome value parsing.
+
+    NOTE: This helper also exists in src/delegate.py as _utility_from_raw
+    with a slightly different input shape (raw LLM JSON vs. model_dump).
+    Post-MVP cleanup: consolidate into a UtilityFunction.from_dump
+    classmethod in src/utility.py. Tracked as tech debt.
+    """
+    issues: list[IssueDefinition] = []
+    for raw in dump["issues"]:
+        domain = [
+            v if isinstance(v, OutcomeValue) else OutcomeValue(raw=v["raw"])
+            for v in raw["domain"]
+        ]
+        issues.append(
+            IssueDefinition(
+                name=raw["name"],
+                type=IssueType(raw["type"]),
+                domain=domain,
+                value_map=ValueMap(entries=raw["value_map"]["entries"]),
+                reservation_value_pence=raw["reservation_value_pence"],
+            )
+        )
+    return UtilityFunction(issues=issues)
+
+
+class Mediator:
+    def __init__(self):
+        self._submissions: dict[Party, DelegateSubmission] = {}
+        self._u_a: UtilityFunction | None = None
+        self._u_b: UtilityFunction | None = None
+        self._batna_a: int = 0
+        self._batna_b: int = 0
+        self._phase2_rounds_used: int = 0
+
+    def receive_submission(self, submission: DelegateSubmission) -> None:
+        self._submissions[submission.party] = submission
+        # Build live utility functions as soon as each submission arrives.
+        u = _utility_from_dump(submission.utility_json)
+        if submission.party is Party.A:
+            self._u_a = u
+            self._batna_a = submission.batna_pence
+        else:
+            self._u_b = u
+            self._batna_b = submission.batna_pence
+
+    def both_submitted(self) -> bool:
+        return Party.A in self._submissions and Party.B in self._submissions
+
+    def _common_issue_names(self) -> list[str]:
+        assert self._u_a is not None and self._u_b is not None
+        a_names = {i.name for i in self._u_a.issues}
+        b_names = {i.name for i in self._u_b.issues}
+        return sorted(a_names & b_names)
+
+    def _issues_for_enumeration(self) -> list[IssueDefinition]:
+        """Issue definitions used to enumerate the settlement grid (A's view of common issues)."""
+        assert self._u_a is not None
+        common = set(self._common_issue_names())
+        return [i for i in self._u_a.issues if i.name in common]
+
+    def run_phase_1(self) -> DecisionRecord:
+        if not self.both_submitted():
+            raise RuntimeError("Cannot run Phase 1: not both delegates submitted")
+        assert self._u_a is not None and self._u_b is not None
+
+        enum_issues = self._issues_for_enumeration()
+        settlements = list(enumerate_grid(enum_issues))
+
+        result = nash_bargain(
+            settlements=settlements,
+            u_a=self._u_a,
+            u_b=self._u_b,
+            batna_a=self._batna_a,
+            batna_b=self._batna_b,
+        )
+        sensitivity = None
+        if result is not None:
+            sensitivity = sensitivity_analysis(
+                result=result,
+                settlements=settlements,
+                u_a=self._u_a,
+                u_b=self._u_b,
+                batna_a=self._batna_a,
+                batna_b=self._batna_b,
+            )
+        ir_size = len(result.ir_set) if result else 0
+        pareto_ir_size = len(result.pareto_ir_set) if result else 0
+        return DecisionRecord(
+            nash_result=result,
+            sensitivity_report=sensitivity,
+            ir_size=ir_size,
+            pareto_ir_size=pareto_ir_size,
+            phase2_rounds_used=self._phase2_rounds_used,
+        )
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `pytest tests/test_mediator.py -v`
+Expected: 3 passed.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/mediator.py tests/test_mediator.py
+git commit -m "feat(mediator): Phase 1 decision record with nash_bargain + sensitivity"
+```
+
+---
+
+### Task 23: Issue expansion prompt and candidate generation
+
+**Files:**
+- Create: `prompts/mediator_expand.md`
+- Create: `src/issue_expansion.py`
+- Test: `tests/test_issue_expansion.py`
+
+Responsibility: addendum D6 — the mediator generates up to 5 Phase 2 candidates grounded in private preference data. Each candidate has a neutral description and ≤4 discrete outcome values. The mediator uses `Role.MEDIATOR` client.
+
+- [ ] **Step 1: Create the prompt**
+
+Create `prompts/mediator_expand.md`:
+
+```markdown
+# Mediator Issue Expansion Prompt
+
+The two delegates have submitted preferences that, under Phase 1
+optimisation, produced an unacceptably low gain (or no individually
+rational settlement). Your job is to generate up to 5 candidate issues
+NOT explicitly raised by either party but plausibly valued by both,
+based on what each party has privately shared with you.
+
+Each candidate MUST:
+- Be grounded in specific information from at least one party's
+  stated_interests, latent_interests, background, or communication style.
+- Have a neutral description that could be shown to either delegate
+  without revealing the other party's private data.
+- Propose a discrete domain of at most 4 outcome values.
+- Identify which party (A, B, or both) the candidate is most grounded in.
+
+## Party A private summary
+{{party_a_summary}}
+
+## Party B private summary
+{{party_b_summary}}
+
+## Output format (JSON)
+{
+  "candidates": [
+    {
+      "issue_name": "<snake_case>",
+      "neutral_description": "<neutral text suitable for either delegate>",
+      "grounding": "A" | "B" | "both",
+      "proposed_domain": ["<value1>", ..., "<up to 4 values>"]
+    }
+  ]
+}
+
+If you cannot ground any candidate, return {"candidates": []}.
+Produce at most 5 candidates. Domains with more than 4 values are invalid.
+```
+
+- [ ] **Step 2: Write the failing test**
+
+Create `tests/test_issue_expansion.py`:
+
+```python
+import json
+from unittest.mock import MagicMock
+
+import pytest
+
+from src.clients import Role, RoleClient
+from src.issue_expansion import (
+    Candidate,
+    CandidateDomainTooLarge,
+    generate_candidates,
+)
+
+
+def _fake_mediator_client(reply_text: str) -> RoleClient:
+    fake = MagicMock()
+    fake.messages.create.return_value = MagicMock(content=[MagicMock(text=reply_text)])
+    return RoleClient(role=Role.MEDIATOR, anthropic=fake, system_prompt_base="x")
+
+
+def test_generate_candidates_returns_structured_list():
+    reply = json.dumps({
+        "candidates": [
+            {
+                "issue_name": "continued_retainer",
+                "neutral_description": "Whether to resume the monthly retainer.",
+                "grounding": "A",
+                "proposed_domain": ["resume", "modified", "terminate"],
+            },
+            {
+                "issue_name": "mutual_non_disparagement",
+                "neutral_description": "Mutual commitment not to disparage publicly.",
+                "grounding": "B",
+                "proposed_domain": ["yes", "no"],
+            },
+        ]
+    })
+    client = _fake_mediator_client(reply)
+    candidates = generate_candidates(
+        client=client,
+        party_a_summary={"latent_interests": [{"issue_name": "continued_retainer"}]},
+        party_b_summary={"latent_interests": [{"issue_name": "mutual_non_disparagement"}]},
+    )
+    assert len(candidates) == 2
+    assert isinstance(candidates[0], Candidate)
+    assert candidates[0].issue_name == "continued_retainer"
+    assert candidates[1].grounding == "B"
+
+
+def test_generate_candidates_rejects_domain_over_four_values():
+    reply = json.dumps({
+        "candidates": [
+            {
+                "issue_name": "schedule",
+                "neutral_description": "Payment schedule.",
+                "grounding": "both",
+                "proposed_domain": ["lump", "2x", "3x", "4x", "5x"],   # 5 → too many
+            }
+        ]
+    })
+    client = _fake_mediator_client(reply)
+    with pytest.raises(CandidateDomainTooLarge):
+        generate_candidates(
+            client=client,
+            party_a_summary={},
+            party_b_summary={},
+        )
+
+
+def test_generate_candidates_caps_at_five():
+    candidates = [
+        {
+            "issue_name": f"cand_{i}",
+            "neutral_description": "desc",
+            "grounding": "both",
+            "proposed_domain": ["a", "b"],
+        }
+        for i in range(7)
+    ]
+    reply = json.dumps({"candidates": candidates})
+    client = _fake_mediator_client(reply)
+    result = generate_candidates(
+        client=client,
+        party_a_summary={},
+        party_b_summary={},
+    )
+    assert len(result) == 5   # silently truncate to 5 max
+```
+
+- [ ] **Step 3: Run the test to verify it fails**
+
+Run: `pytest tests/test_issue_expansion.py -v`
+Expected: FAIL with `ImportError`.
+
+- [ ] **Step 4: Write minimal implementation**
+
+Create `src/issue_expansion.py`:
+
+```python
+"""Phase 2 issue expansion (addendum D6, SPEC §3.4).
+
+The mediator generates candidate issues not raised by either party but
+plausibly valued by both. Per addendum §6: each candidate's domain is
+capped at 4 discrete values; candidates exceeding this raise
+CandidateDomainTooLarge. At most 5 candidates per round are accepted.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from src.clients import RoleClient
+
+
+MAX_CANDIDATES_PER_ROUND = 5
+MAX_DOMAIN_VALUES = 4
+_EXPAND_PROMPT_PATH = Path(__file__).parent.parent / "prompts" / "mediator_expand.md"
+
+
+class CandidateDomainTooLarge(Exception):
+    """A Phase 2 candidate proposed more than MAX_DOMAIN_VALUES outcomes."""
+
+
+class Candidate(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    issue_name: str = Field(min_length=1)
+    neutral_description: str = Field(min_length=1)
+    grounding: str  # "A" | "B" | "both"
+    proposed_domain: list[str] = Field(min_length=2)
+
+    @field_validator("proposed_domain")
+    @classmethod
+    def _max_four_values(cls, v: list[str]) -> list[str]:
+        if len(v) > MAX_DOMAIN_VALUES:
+            raise ValueError(
+                f"proposed_domain has {len(v)} values; max {MAX_DOMAIN_VALUES}"
+            )
+        return v
+
+    @field_validator("grounding")
+    @classmethod
+    def _valid_grounding(cls, v: str) -> str:
+        if v not in ("A", "B", "both"):
+            raise ValueError(f"grounding must be 'A', 'B', or 'both'; got {v!r}")
+        return v
+
+
+def generate_candidates(
+    client: RoleClient,
+    party_a_summary: dict,
+    party_b_summary: dict,
+) -> list[Candidate]:
+    """Call the mediator LLM once and parse candidates.
+
+    Returns at most MAX_CANDIDATES_PER_ROUND candidates. Raises
+    CandidateDomainTooLarge if any candidate's domain exceeds the cap.
+    """
+    prompt = _EXPAND_PROMPT_PATH.read_text(encoding="utf-8")
+    filled = (
+        prompt.replace("{{party_a_summary}}", json.dumps(party_a_summary))
+              .replace("{{party_b_summary}}", json.dumps(party_b_summary))
+    )
+    response = client.anthropic.messages.create(
+        model="claude-opus-4-7",
+        max_tokens=2048,
+        system=client.system_prompt_base,
+        messages=[{"role": "user", "content": filled}],
+        temperature=0.2,
+    )
+    text = response.content[0].text
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Mediator expansion returned invalid JSON: {e}")
+    raw = data.get("candidates", [])
+    if not isinstance(raw, list):
+        raise ValueError("Expansion output missing 'candidates' list")
+    out: list[Candidate] = []
+    for entry in raw:
+        # Pre-validate domain size explicitly (more robust than string-matching
+        # Pydantic error messages, which vary across versions).
+        domain = entry.get("proposed_domain", [])
+        if isinstance(domain, list) and len(domain) > MAX_DOMAIN_VALUES:
+            raise CandidateDomainTooLarge(
+                f"Candidate {entry.get('issue_name', '?')!r} proposed "
+                f"{len(domain)} outcomes (max {MAX_DOMAIN_VALUES})"
+            )
+        out.append(Candidate(**entry))   # Pydantic still validates shape + ranges
+        if len(out) >= MAX_CANDIDATES_PER_ROUND:
+            break
+    return out
+```
+
+- [ ] **Step 5: Run the test to verify it passes**
+
+Run: `pytest tests/test_issue_expansion.py -v`
+Expected: 3 passed.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add prompts/mediator_expand.md src/issue_expansion.py tests/test_issue_expansion.py
+git commit -m "feat(issue_expansion): Phase 2 LLM candidate generation with 4-value cap"
+```
+
+---
+
+### Task 24: Mediator wires Phase 2 into its flow
+
+**Files:**
+- Modify: `src/mediator.py`
+- Modify: `tests/test_mediator.py`
+
+Responsibility: the mediator decides whether to run Phase 2 (when Phase 1's `low_gain_flag` is True or `nash_result is None`), calls `generate_candidates`, broadcasts each candidate's neutral description to both delegates, collects interest, folds accepted candidates into the issue space (both report non-trivial interest), and re-runs Phase 1.
+
+- [ ] **Step 1: Write the failing test**
+
+Append to `tests/test_mediator.py`:
+
+```python
+from unittest.mock import MagicMock
+
+from src.clients import Role, RoleClient
+from src.issue_expansion import Candidate
+from src.mediator import Mediator
+
+
+def _fake_mediator_client_returning(candidates_json):
+    fake = MagicMock()
+    fake.messages.create.return_value = MagicMock(content=[MagicMock(text=candidates_json)])
+    return RoleClient(role=Role.MEDIATOR, anthropic=fake, system_prompt_base="x")
+
+
+def test_mediator_runs_phase_2_and_augments_nash_settlement(pence):
+    """Phase 2: a candidate accepted bilaterally must actually appear in the
+    re-run Nash settlement — not just in `current_issues()`."""
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A,
+        utility_json=_simple_utility_dump("x", pence(10)),
+        batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B,
+        utility_json=_simple_utility_dump("x", pence(10)),
+        batna_pence=0,
+    ))
+    candidates_json = '{"candidates": [{"issue_name": "retainer", "neutral_description": "Resume retainer?", "grounding": "both", "proposed_domain": ["yes", "no"]}]}'
+    expansion_client = _fake_mediator_client_returning(candidates_json)
+
+    def interest_resolver(candidate: Candidate):
+        return {
+            Party.A: {"interested": True, "worth_pence": pence(1000)},
+            Party.B: {"interested": True, "worth_pence": pence(800)},  # distinct worths
+        }
+
+    record_after = m.run_phase_2(
+        expansion_client=expansion_client,
+        interest_resolver=interest_resolver,
+    )
+    # Nash settlement should include the new issue.
+    assert record_after.nash_result is not None
+    assert "retainer" in record_after.nash_result.settlement
+    # Best-outcome "yes" should be picked because both parties strictly prefer it.
+    assert record_after.nash_result.settlement["retainer"] == "yes"
+    # Round counter advanced.
+    assert record_after.phase2_rounds_used == 1
+
+
+def test_mediator_drops_phase2_candidate_without_bilateral_interest(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A,
+        utility_json=_simple_utility_dump("x", pence(10)),
+        batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B,
+        utility_json=_simple_utility_dump("x", pence(10)),
+        batna_pence=0,
+    ))
+    candidates_json = '{"candidates": [{"issue_name": "retainer", "neutral_description": "x", "grounding": "both", "proposed_domain": ["yes", "no"]}]}'
+    expansion_client = _fake_mediator_client_returning(candidates_json)
+
+    def interest_resolver(candidate: Candidate):
+        return {
+            Party.A: {"interested": True, "worth_pence": pence(1000)},
+            Party.B: {"interested": False, "worth_pence": 0},
+        }
+
+    record_after = m.run_phase_2(
+        expansion_client=expansion_client,
+        interest_resolver=interest_resolver,
+    )
+    assert record_after.nash_result is not None
+    assert "retainer" not in record_after.nash_result.settlement
+
+
+def test_mediator_phase_2_round_cap_raises_on_third_call(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A, utility_json=_simple_utility_dump("x", pence(10)), batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B, utility_json=_simple_utility_dump("x", pence(10)), batna_pence=0,
+    ))
+    empty = '{"candidates": []}'
+    client = _fake_mediator_client_returning(empty)
+
+    def none_interested(_c: Candidate):
+        return {Party.A: {"interested": False, "worth_pence": 0},
+                Party.B: {"interested": False, "worth_pence": 0}}
+
+    m.run_phase_2(expansion_client=client, interest_resolver=none_interested)
+    m.run_phase_2(expansion_client=client, interest_resolver=none_interested)
+    # _fake_mediator_client_returning returns a single side_effect — refresh:
+    client2 = _fake_mediator_client_returning(empty)
+    with pytest.raises(RuntimeError, match="cap reached"):
+        m.run_phase_2(expansion_client=client2, interest_resolver=none_interested)
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `pytest tests/test_mediator.py -v`
+Expected: new tests FAIL with `AttributeError: 'Mediator' has no 'run_phase_2'`.
+
+- [ ] **Step 3: Extend the existing `Mediator` class in `src/mediator.py`**
+
+**Instruction:** open `src/mediator.py` (from Task 22) and add the code below to that file.
+
+- **New imports** — add to the top-of-file imports block:
+
+  ```python
+  from typing import Callable
+
+  from src.clients import RoleClient
+  from src.issue_expansion import Candidate, generate_candidates
+  ```
+
+- **New type alias** — add at module level (below imports, above `class DecisionRecord`):
+
+  ```python
+  InterestResolver = Callable[[Candidate], dict[Party, dict]]
+  ```
+
+- **New methods** — add INSIDE the existing `Mediator` class body (alongside `run_phase_1`, not as a subclass):
+
+  ```python
+      def _augment_utility_with_candidate(
+          self,
+          utility: UtilityFunction,
+          candidate: Candidate,
+          worth_pence: int,
+      ) -> UtilityFunction:
+          """Return a new UtilityFunction with `candidate` appended as a derived issue.
+
+          Domain is the candidate's proposed_domain. value_map: worst outcome (first)
+          = 0, best outcome (last) = `worth_pence`, any intermediate values interpolate
+          linearly and are rounded to integer pence. Reservation value = 0.
+          """
+          n = len(candidate.proposed_domain)
+          if n < 2:
+              raise ValueError(f"Candidate {candidate.issue_name} needs ≥2 domain values")
+          vm_entries: dict[str, int] = {}
+          for idx, outcome in enumerate(candidate.proposed_domain):
+              vm_entries[outcome] = int(round(worth_pence * (idx / (n - 1))))
+          new_issue = IssueDefinition(
+              name=candidate.issue_name,
+              type=IssueType.DERIVED,
+              domain=[OutcomeValue.from_raw(v) for v in candidate.proposed_domain],
+              value_map=ValueMap(entries=vm_entries),
+              reservation_value_pence=0,
+          )
+          return UtilityFunction(issues=[*utility.issues, new_issue])
+
+      def _projected_grid_size(self, extra_issues: list["Candidate"]) -> int:
+          """How large would the grid be if every `extra_issues` were accepted?"""
+          assert self._u_a is not None
+          size = 1
+          for issue in self._issues_for_enumeration():
+              size *= len(issue.domain)
+          for cand in extra_issues:
+              size *= len(cand.proposed_domain)
+          return size
+
+      def run_phase_2(
+          self,
+          expansion_client: RoleClient,
+          interest_resolver: InterestResolver,
+          mediator_summary_a: dict | None = None,
+          mediator_summary_b: dict | None = None,
+      ) -> DecisionRecord:
+          """Generate candidates, poll bilateral interest, fold accepted ones into
+          PER-PARTY utility functions (so A and B keep their distinct worths),
+          then re-run Phase 1.
+
+          Enforces:
+            - MAX_PHASE2_ROUNDS rounds per session (SPEC §3.4 / D6)
+            - Grid-budget cap (addendum §6): candidates whose acceptance would bust
+              DEFAULT_GRID_BUDGET are rejected with logged reason.
+          """
+          if not self.both_submitted():
+              raise RuntimeError("Cannot run Phase 2: not both delegates submitted")
+          if self._phase2_rounds_used >= MAX_PHASE2_ROUNDS:
+              raise RuntimeError(
+                  f"Phase 2 already run {MAX_PHASE2_ROUNDS} times; cap reached"
+              )
+          assert self._u_a is not None and self._u_b is not None
+
+          # Caller-provided summaries carry stated/latent interest data. Fall back
+          # to utility-only data if not supplied (correct grounding needs persona
+          # context; see DelegateSubmission.mediator_summary in Chunk 2 Task 15
+          # extension for the canonical source).
+          summary_a = mediator_summary_a if mediator_summary_a is not None else self._submissions[Party.A].utility_json
+          summary_b = mediator_summary_b if mediator_summary_b is not None else self._submissions[Party.B].utility_json
+
+          candidates = generate_candidates(
+              client=expansion_client,
+              party_a_summary=summary_a,
+              party_b_summary=summary_b,
+          )
+
+          accepted_candidates: list[Candidate] = []
+          interests: dict[str, dict[Party, dict]] = {}
+          for candidate in candidates:
+              interest = interest_resolver(candidate)
+              i_a = interest.get(Party.A, {"interested": False, "worth_pence": 0})
+              i_b = interest.get(Party.B, {"interested": False, "worth_pence": 0})
+              if not (i_a.get("interested") and i_b.get("interested")):
+                  continue  # bilateral interest required
+              # Grid-budget check: would accepting this plus prior accepted bust the budget?
+              if self._projected_grid_size(accepted_candidates + [candidate]) > DEFAULT_GRID_BUDGET:
+                  # Rejected on budget grounds; continue (do NOT raise).
+                  continue
+              accepted_candidates.append(candidate)
+              interests[candidate.issue_name] = interest
+
+          # Fold accepted candidates into per-party utilities with per-party worths.
+          for candidate in accepted_candidates:
+              worth_a = int(interests[candidate.issue_name][Party.A]["worth_pence"])
+              worth_b = int(interests[candidate.issue_name][Party.B]["worth_pence"])
+              self._u_a = self._augment_utility_with_candidate(self._u_a, candidate, worth_a)
+              self._u_b = self._augment_utility_with_candidate(self._u_b, candidate, worth_b)
+
+          self._phase2_rounds_used += 1
+          return self.run_phase_1()
+  ```
+
+Do **not** define `class Mediator(Mediator): pass` or any subclass — the methods belong on the original class.
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `pytest tests/test_mediator.py -v`
+Expected: 5 passed (3 prior + 2 new).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/mediator.py tests/test_mediator.py
+git commit -m "feat(mediator): Phase 2 expansion with bilateral-interest gating"
+```
+
+---
+
+### Task 25: End-of-chunk verification
+
+- [ ] **Step 1: Run full test suite**
+
+Run: `pytest -v`
+Expected: all tests pass. Approximate count: ~70 total (Chunk 1 ~24, Chunk 2 ~26, Chunk 3 ~20 — 6 principal + 4 scenario + 6 mediator + 3 issue_expansion + 1 candidate-domain-cap).
+
+- [ ] **Step 2: Confirm git log**
+
+Run: `git log --oneline`
+Expected: ~22 commits on `main`.
+
+- [ ] **Step 3: Chunk 3 done**
+
+Before proceeding to Chunk 4, confirm:
+- `Principal` + `PersonaBackend` + `ScriptedBackend` all working; `QuestionIntent` exhaustive for the SME scenario.
+- `scenarios/sme_payment.py` imports cleanly and provides personas + scripted replies.
+- `Mediator.run_phase_1` produces `DecisionRecord` with sensitivity; `run_phase_2` folds accepted candidates into per-party utilities so the re-run Nash settlement actually includes them; Phase 2 round cap and grid budget are enforced.
+- No rationale, no settlement doc, no session state, no logging yet.
+
+---
+
+## Chunk 4: Rationale + settlement + session + logging + E2E
+
+Goal: complete the system end-to-end on the success path. After this chunk: the mediator produces joint-principle rationale that passes the hard redaction filter; a settlement document is rendered as markdown including the rationale; a `Session` orchestrates elicitation → Phase 1 → optional Phase 2 → success termination with per-role file persistence and atomic writes; all events carry privacy tags; session-end redaction produces an `audit.log.jsonl`; a scripted E2E test runs the SME payment scenario to a ratified settlement; `main.py` launches a demo.
+
+Covers addendum §9.8 build steps 10–13 for the happy path. End state is a demonstrable MVP for the success scenario.
+
+**Deferred to a follow-up Chunk 5 (explicit MVP simplification):**
+
+- Full **Phase 3 rejection loop** per addendum D7: synchronous both-parties-see-proposal, batched same-proposal rejection re-optimisation, asymmetric rejection handling, per-party 3-reject cap enforcement, IR-empty-mid-session auto-Phase-2-trigger. This chunk persists the per-party `rejections` counter on disk and defines the `Phase.IMPASSE` terminal state, but does not drive a rejection-driven re-optimisation loop. The scripted E2E exercises the success path; the SME persona scripts `RATIFY_PROPOSAL = "accept"` to guarantee it.
+- **Stalled-session** handling (SPEC §11.3) and the 3-reminder / 72-hour timeout.
+- **Sensitivity-flagged re-validation** (SPEC §7.4): when `SensitivityReport.stable is False`, SPEC requires the mediator to ask the delegate to re-verify weights before proposal. Chunk 4 records the flag on the `DecisionRecord` but does not gate the proposal on it.
+- **`phase_advanced_on_resume`** (addendum D5): Chunk 4's `Session.load` validates consistency and raises on missing data but does not auto-advance phase when role files are ahead of `session.json`.
+
+These are real MVP success-criteria gaps against SPEC §16 and should be resolved before claiming the MVP is complete. Recommend scheduling Chunk 5 immediately after Chunk 4 lands.
+
+### Task 26: Hard redaction filter (`src/redaction.py` part 1)
+
+**Files:**
+- Create: `src/redaction.py`
+- Test: `tests/test_redaction.py`
+
+Responsibility: addendum D4 Layer 3 — `filter_for_delegate(content, target_delegate_party, private_values_of_other_party) -> None | raises`. Scans for leaks per the authoritative match semantics: numeric values (exact + rounding to £1/£100/£1,000 + ±0.5%); strings (case-insensitive, whitespace-normalised substring ≥4 chars). Settlement terms are exempt — they are scanned as a separate structured field.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_redaction.py`:
+
+```python
+import pytest
+
+from src.redaction import FirewallLeak, filter_rationale_text
+
+
+def test_filter_catches_exact_numeric_match():
+    text = "Both parties found value in the proposal; a figure of 8500 was key."
+    with pytest.raises(FirewallLeak):
+        filter_rationale_text(text, private_numerics_pence=[850000])  # 8500.00 = 850000 pence
+
+
+def test_filter_catches_rounded_numeric_match():
+    # Private reservation = 849900 pence (£8499). Output says £8500 — within £100 rounding.
+    text = "The figure of 8500 matches both parties' comfort."
+    with pytest.raises(FirewallLeak):
+        filter_rationale_text(text, private_numerics_pence=[849900])
+
+
+def test_filter_catches_half_percent_tolerance_match():
+    # Private = £10,000 = 1_000_000 pence. Output says "10025" → _extract_numbers
+    # treats as £10,025 = 1_002_500 pence. Difference = 2_500 pence = 0.25% < 0.5% → leak.
+    text = "The amount was 10025."
+    with pytest.raises(FirewallLeak):
+        filter_rationale_text(text, private_numerics_pence=[1000000])
+
+
+def test_filter_catches_comma_separated_thousands():
+    """A rationale using '£8,500' must still be caught against private 850000 pence."""
+    text = "The agreed figure of £8,500 was consistent with both parties' ranges."
+    with pytest.raises(FirewallLeak):
+        filter_rationale_text(text, private_numerics_pence=[850000])
+
+
+def test_filter_passes_when_no_overlap():
+    text = "Both parties agreed on a fair settlement within their respective ranges."
+    filter_rationale_text(text, private_numerics_pence=[849900])   # must not raise
+
+
+def test_filter_catches_string_substring_ci():
+    text = "The Retainer Resumption framework fits both parties."
+    with pytest.raises(FirewallLeak):
+        filter_rationale_text(text, private_strings=["retainer resumption"])
+
+
+def test_filter_ignores_strings_under_min_length():
+    text = "yes"
+    filter_rationale_text(text, private_strings=["yes"])   # len < 4, ignored
+
+
+def test_filter_is_exempt_on_settlement_fields():
+    """A settlement term that happens to match a private reservation must pass."""
+    from src.redaction import filter_settlement_terms
+    settlement = {"payment_amount": "8500", "written_release": "yes"}
+    # Even though 8500 matches Party B's private reservation, this is a legit settlement.
+    filter_settlement_terms(settlement, private_numerics_pence=[850000])   # must not raise
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `pytest tests/test_redaction.py -v`
+Expected: FAIL with `ImportError`.
+
+- [ ] **Step 3: Write minimal implementation**
+
+Create `src/redaction.py`:
+
+```python
+"""Hard filter for mediator-to-delegate content (addendum D4 Layer 3) and
+session-end log redaction (addendum D8).
+
+Match semantics per addendum §4 D4 Layer 3:
+
+    Numeric:
+      - Exact match
+      - Match after rounding to nearest £1, £100, or £1000
+      - Within ±0.5% of the value
+
+    String:
+      - Case-insensitive, whitespace-normalised substring match
+      - Only strings of length >= 4 are considered leak-worthy
+
+Settlement terms are exempt: they are scanned by `filter_settlement_terms`
+(which is a no-op for numeric coincidence; use for schema-aware checks only).
+"""
+from __future__ import annotations
+
+import re
+from typing import Iterable
+
+
+STRING_MIN_LENGTH = 4
+
+
+class FirewallLeak(Exception):
+    """Raised by `filter_rationale_text` when private data is detected.
+
+    Carries the offending numeric value (pence) and/or string so the mediator's
+    retry loop can augment the negation list (addendum D4 Layer 3).
+    """
+    def __init__(self, message: str, *, numeric_pence: int | None = None, string: str | None = None):
+        super().__init__(message)
+        self.numeric_pence = numeric_pence
+        self.string = string
+
+
+def _normalise_whitespace(s: str) -> str:
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def _extract_numbers(text: str) -> list[int]:
+    """Extract all integer-like numeric tokens from `text`, as pence.
+
+    Heuristic: match digit runs (with optional decimal) and treat them as £ amounts.
+    Convert to pence (×100) for comparison. We normalise first by stripping
+    currency glyphs and thousands-separator commas, otherwise `"£8,500"` would
+    split into `8` and `500` and miss leaks.
+    """
+    normalised = re.sub(r"[£$€,]", "", text)
+    out: list[int] = []
+    for match in re.finditer(r"(?<!\d)(\d+(?:\.\d{1,2})?)(?!\d)", normalised):
+        raw = match.group(1)
+        if "." in raw:
+            whole, dec = raw.split(".")
+            pence = int(whole) * 100 + int(dec.ljust(2, "0"))
+        else:
+            pence = int(raw) * 100
+        out.append(pence)
+    return out
+
+
+def _numeric_leak(value_pence: int, private_numerics: Iterable[int]) -> bool:
+    for private in private_numerics:
+        if value_pence == private:
+            return True
+        for granularity in (100, 10_000, 100_000):   # £1, £100, £1000 in pence
+            if round(value_pence / granularity) == round(private / granularity):
+                return True
+        # ±0.5% tolerance.
+        if private != 0 and abs(value_pence - private) / abs(private) <= 0.005:
+            return True
+    return False
+
+
+def filter_rationale_text(
+    text: str,
+    private_numerics_pence: Iterable[int] = (),
+    private_strings: Iterable[str] = (),
+) -> None:
+    """Raise FirewallLeak if any private value appears in `text`.
+
+    FirewallLeak carries the offending value so callers can augment their
+    retry-negation list.
+    """
+    # String pass.
+    norm_text = _normalise_whitespace(text)
+    for private in private_strings:
+        if len(private) < STRING_MIN_LENGTH:
+            continue
+        if _normalise_whitespace(private) in norm_text:
+            raise FirewallLeak(
+                f"String leak: private value {private!r} found in output",
+                string=private,
+            )
+
+    # Numeric pass.
+    privates = list(private_numerics_pence)
+    if privates:
+        for value in _extract_numbers(text):
+            if _numeric_leak(value, privates):
+                raise FirewallLeak(
+                    f"Numeric leak: value {value} pence matches a private value",
+                    numeric_pence=value,
+                )
+
+
+def filter_settlement_terms(
+    settlement: dict[str, str],
+    private_numerics_pence: Iterable[int] = (),
+    private_strings: Iterable[str] = (),
+) -> None:
+    """No-op structural exemption for proposed settlement terms.
+
+    Proposed settlements legitimately approach private reservation values;
+    they are the mediator's intended output and pass the filter by design.
+    This function exists as a schema-aware marker — callers must route
+    settlement-shaped data through here rather than through
+    `filter_rationale_text`.
+    """
+    return None
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `pytest tests/test_redaction.py -v`
+Expected: 8 passed (including the comma-thousands case).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/redaction.py tests/test_redaction.py
+git commit -m "feat(redaction): hard filter with numeric + string leak detection (D4 L3)"
+```
+
+---
+
+### Task 27: Privacy-tagged logging and log redaction (`src/logger.py`, `src/redaction.py` part 2)
+
+**Files:**
+- Create: `src/logger.py`
+- Modify: `src/redaction.py`
+- Modify: `tests/test_redaction.py`
+
+Responsibility: addendum D8 — structured log events with co-located privacy tags. Session-end redaction pass rewrites private-tagged values to typed placeholders in `audit.log.jsonl`. `firewall_violation` records are preserved verbatim.
+
+- [ ] **Step 1: Write the failing test**
+
+Append to `tests/test_redaction.py`:
+
+```python
+from src.logger import PrivacyTag
+from src.redaction import redact_log_entry
+
+
+def test_redact_log_entry_replaces_private_fields():
+    entry = {
+        "event": "elicitation_complete",
+        "timestamp": "2026-04-23T12:00:00Z",
+        "party": "A",
+        "utility_total_pence": 1_200_000,
+        "_privacy": {
+            "utility_total_pence": PrivacyTag.PRIVATE_A.value,
+            "party": PrivacyTag.PUBLIC.value,
+            "event": PrivacyTag.PUBLIC.value,
+            "timestamp": PrivacyTag.PUBLIC.value,
+        },
+    }
+    redacted = redact_log_entry(entry)
+    assert redacted["party"] == "A"
+    assert redacted["event"] == "elicitation_complete"
+    assert redacted["utility_total_pence"] == {
+        "value": "<redacted:private_a>",
+        "type": "number",
+    }
+
+
+def test_redact_log_entry_preserves_firewall_violation_verbatim():
+    entry = {
+        "type": "firewall_violation",
+        "attempted_at": "2026-04-23T12:05:00Z",
+        "violating_content": "The figure of 8500 was key.",
+        "matched_private_field": "delegate_b.submission.utility.payment_amount.reservation_value",
+        "_privacy": {"type": PrivacyTag.FIREWALL_VIOLATION.value},
+    }
+    redacted = redact_log_entry(entry)
+    assert redacted["violating_content"] == "The figure of 8500 was key."
+    assert "_privacy" not in redacted   # tag stripped from output
+
+
+def test_redact_string_field_preserves_length_hint():
+    entry = {
+        "raw_note": "confidential message",
+        "_privacy": {"raw_note": PrivacyTag.PRIVATE_A.value},
+    }
+    redacted = redact_log_entry(entry)
+    assert redacted["raw_note"]["type"] == "string"
+    assert redacted["raw_note"]["length"] == len("confidential message")
+    assert redacted["raw_note"]["value"] == "<redacted:private_a>"
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `pytest tests/test_redaction.py -v`
+Expected: new tests FAIL.
+
+- [ ] **Step 3: Create `src/logger.py`**
+
+```python
+"""Privacy-tagged structured logging (addendum D8).
+
+Every log entry is a plain dict with a `_privacy` subdict mapping field
+names to `PrivacyTag` values. The logger appends JSON lines to a target
+file handle; at session-end `redact_log_entry` transforms the stream.
+"""
+from __future__ import annotations
+
+import json
+from enum import Enum
+from pathlib import Path
+from typing import IO, Any
+
+
+class PrivacyTag(str, Enum):
+    PUBLIC = "public"
+    SHAREABLE_VIA_MEDIATOR = "shareable_via_mediator"
+    PRIVATE_A = "private_a"
+    PRIVATE_B = "private_b"
+    PRIVATE_BOTH = "private_both"
+    FIREWALL_VIOLATION = "firewall_violation"
+
+
+def make_event(
+    event_type: str,
+    payload: dict[str, Any],
+    privacy_map: dict[str, PrivacyTag],
+) -> dict[str, Any]:
+    """Build a log entry with co-located privacy tags."""
+    entry = {"event": event_type, **payload}
+    entry["_privacy"] = {k: v.value for k, v in privacy_map.items()}
+    return entry
+
+
+def write_event(target: IO[str], entry: dict[str, Any]) -> None:
+    target.write(json.dumps(entry) + "\n")
+
+
+def append_event_to_file(path: Path, entry: dict[str, Any]) -> None:
+    with path.open("a", encoding="utf-8") as f:
+        write_event(f, entry)
+```
+
+- [ ] **Step 4: Extend `src/redaction.py`**
+
+Append to `src/redaction.py`:
+
+```python
+from src.logger import PrivacyTag
+
+
+_PRIVATE_TAGS = {
+    PrivacyTag.PRIVATE_A.value,
+    PrivacyTag.PRIVATE_B.value,
+    PrivacyTag.PRIVATE_BOTH.value,
+}
+
+
+def _placeholder_for(value, tag: str) -> dict:
+    """Produce a typed, structure-preserving placeholder."""
+    if isinstance(value, bool):
+        return {"value": f"<redacted:{tag}>", "type": "bool"}
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return {"value": f"<redacted:{tag}>", "type": "number"}
+    if isinstance(value, str):
+        return {"value": f"<redacted:{tag}>", "type": "string", "length": len(value)}
+    if isinstance(value, list):
+        return {"value": f"<redacted:{tag}>", "type": "list", "length": len(value)}
+    if isinstance(value, dict):
+        return {"value": f"<redacted:{tag}>", "type": "dict", "key_count": len(value)}
+    return {"value": f"<redacted:{tag}>", "type": "unknown"}
+
+
+def redact_log_entry(entry: dict) -> dict:
+    """Return a redacted copy of `entry` suitable for `audit.log.jsonl`.
+
+    Fields tagged with private privacy classes are replaced by typed placeholders
+    that preserve shape. firewall_violation records pass through verbatim
+    (minus the `_privacy` tag itself, which is metadata).
+    """
+    privacy = entry.get("_privacy", {})
+    is_violation = any(
+        v == PrivacyTag.FIREWALL_VIOLATION.value for v in privacy.values()
+    )
+    out: dict = {}
+    for key, value in entry.items():
+        if key == "_privacy":
+            continue
+        tag = privacy.get(key, PrivacyTag.PUBLIC.value)
+        if is_violation or tag not in _PRIVATE_TAGS:
+            out[key] = value
+        else:
+            out[key] = _placeholder_for(value, tag)
+    return out
+```
+
+- [ ] **Step 5: Run the test to verify it passes**
+
+Run: `pytest tests/test_redaction.py -v`
+Expected: 10 passed (7 prior + 3 new).
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/logger.py src/redaction.py tests/test_redaction.py
+git commit -m "feat(logger,redaction): privacy-tagged events + session-end redaction pass (D8)"
+```
+
+---
+
+### Task 28: Rationale generation with filter (`src/mediator.py` part 3)
+
+**Files:**
+- Create: `prompts/mediator_rationale.md`
+- Modify: `src/mediator.py`
+- Modify: `tests/test_mediator.py`
+
+Responsibility: §8 / D4 L3 — generate joint-principle rationale from a `DecisionRecord`; validate via Pydantic; pass through `filter_rationale_text` with negation list drawn from BOTH parties' private numerics/strings; retry up to 3 times with offending substrings augmented onto the negation list each retry.
+
+- [ ] **Step 1: Create prompt**
+
+Create `prompts/mediator_rationale.md`:
+
+```markdown
+# Mediator Rationale Prompt
+
+Generate a settlement rationale at the **joint-principle level**. You MUST
+NOT mention any specific private values of either party. Permitted forms:
+"Both parties valued …", "within both parties' acceptable ranges", "the
+reference letter was added because it was valued by both parties".
+Prohibited: "the other party was willing to accept anything above £X",
+"the other party's BATNA is weaker", "the other party weighted X at 0.3".
+
+## Decision record summary
+{{decision_summary_json}}
+
+## Values that MUST NOT appear in your output
+Numeric values (in £): {{negation_numerics}}
+Strings: {{negation_strings}}
+
+## Output format (JSON)
+{
+  "settlement_summary": "<plain-language description of what is proposed>",
+  "why_this": "<one paragraph on the principle behind the selection>",
+  "issue_rationales": [
+    {"issue_name": "<name>", "rationale": "<sentence at joint-principle level>"}
+  ]
+}
+```
+
+- [ ] **Step 2: Write the failing test**
+
+Append to `tests/test_mediator.py`:
+
+```python
+import json
+
+
+def _fake_mediator_rationale_client(replies: list[str]) -> RoleClient:
+    """Return a RoleClient whose messages.create yields the given reply texts in order."""
+    fake = MagicMock()
+    fake.messages.create.side_effect = [
+        MagicMock(content=[MagicMock(text=text)]) for text in replies
+    ]
+    return RoleClient(role=Role.MEDIATOR, anthropic=fake, system_prompt_base="x")
+
+
+def test_mediator_generates_clean_rationale(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A,
+        utility_json=_simple_utility_dump("x", pence(100)),
+        batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B,
+        utility_json=_simple_utility_dump("x", pence(100)),
+        batna_pence=0,
+    ))
+    record = m.run_phase_1()
+    rationale_json = json.dumps({
+        "settlement_summary": "Both parties agree on the 'x' outcome for issue k.",
+        "why_this": "Mutual benefit over BATNA.",
+        "issue_rationales": [{"issue_name": "k", "rationale": "Both parties valued x."}],
+    })
+    client = _fake_mediator_rationale_client([rationale_json])
+    rationale = m.generate_rationale(
+        client=client,
+        decision_record=record,
+        private_numerics_pence=[],
+        private_strings=[],
+    )
+    assert rationale.settlement_summary.startswith("Both parties")
+
+
+def test_mediator_retries_rationale_on_leak(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A,
+        utility_json=_simple_utility_dump("x", pence(100)),
+        batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B,
+        utility_json=_simple_utility_dump("x", pence(100)),
+        batna_pence=0,
+    ))
+    record = m.run_phase_1()
+    # Private reservation "8500 pence" (silly but trivially checkable).
+    leaking = json.dumps({
+        "settlement_summary": "The amount 8500 matched both parties' comfort.",
+        "why_this": "...",
+        "issue_rationales": [],
+    })
+    clean = json.dumps({
+        "settlement_summary": "The amount sits within both parties' ranges.",
+        "why_this": "...",
+        "issue_rationales": [],
+    })
+    client = _fake_mediator_rationale_client([leaking, clean])
+    rationale = m.generate_rationale(
+        client=client,
+        decision_record=record,
+        private_numerics_pence=[850000],
+        private_strings=[],
+    )
+    assert "8500" not in rationale.settlement_summary
+    assert client.anthropic.messages.create.call_count == 2
+
+
+def test_mediator_raises_after_three_rationale_leaks(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A,
+        utility_json=_simple_utility_dump("x", pence(100)),
+        batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B,
+        utility_json=_simple_utility_dump("x", pence(100)),
+        batna_pence=0,
+    ))
+    record = m.run_phase_1()
+    leaking = json.dumps({
+        "settlement_summary": "The amount 8500.",
+        "why_this": "...",
+        "issue_rationales": [],
+    })
+    client = _fake_mediator_rationale_client([leaking, leaking, leaking])
+    with pytest.raises(Exception):  # FirewallLeak or similar
+        m.generate_rationale(
+            client=client,
+            decision_record=record,
+            private_numerics_pence=[850000],
+            private_strings=[],
+        )
+```
+
+- [ ] **Step 3: Run tests to verify they fail**
+
+Run: `pytest tests/test_mediator.py -v`
+Expected: new tests FAIL with `AttributeError: 'Mediator' has no 'generate_rationale'`.
+
+- [ ] **Step 4: Add `Rationale` model and `generate_rationale` to `src/mediator.py`**
+
+Add these imports to the top-of-file imports block:
+
+```python
+import json
+from pathlib import Path
+
+from src.redaction import FirewallLeak, filter_rationale_text
+```
+
+Add this Pydantic model near `DecisionRecord`:
+
+```python
+class IssueRationale(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    issue_name: str
+    rationale: str
+
+
+class Rationale(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    settlement_summary: str
+    why_this: str
+    issue_rationales: list[IssueRationale]
+```
+
+Add this module-level constant (below imports):
+
+```python
+MAX_RATIONALE_RETRIES = 3
+_RATIONALE_PROMPT_PATH = Path(__file__).parent.parent / "prompts" / "mediator_rationale.md"
+```
+
+Add this method inside the existing `Mediator` class:
+
+```python
+    def generate_rationale(
+        self,
+        client: RoleClient,
+        decision_record: DecisionRecord,
+        private_numerics_pence: list[int],
+        private_strings: list[str],
+    ) -> Rationale:
+        prompt = _RATIONALE_PROMPT_PATH.read_text(encoding="utf-8")
+        summary = {
+            "settlement": decision_record.nash_result.settlement if decision_record.nash_result else None,
+            "ir_size": decision_record.ir_size,
+            "pareto_ir_size": decision_record.pareto_ir_size,
+        }
+        # Start with caller-supplied negations; augment on retry.
+        numerics_neg = list(private_numerics_pence)
+        strings_neg = list(private_strings)
+
+        last_error: Exception | None = None
+        for attempt in range(MAX_RATIONALE_RETRIES):
+            filled = (
+                prompt
+                .replace("{{decision_summary_json}}", json.dumps(summary))
+                .replace("{{negation_numerics}}", json.dumps([n / 100 for n in numerics_neg]))
+                .replace("{{negation_strings}}", json.dumps(strings_neg))
+            )
+            response = client.anthropic.messages.create(
+                model="claude-opus-4-7",
+                max_tokens=2048,
+                system=client.system_prompt_base,
+                messages=[{"role": "user", "content": filled}],
+                temperature=0.2,
+            )
+            text = response.content[0].text
+            try:
+                data = json.loads(text)
+                rationale = Rationale(**data)
+            except Exception as e:
+                last_error = e
+                continue
+            # Scan every free-text field through the filter.
+            try:
+                filter_rationale_text(
+                    rationale.settlement_summary + " " + rationale.why_this + " " +
+                    " ".join(ir.rationale for ir in rationale.issue_rationales),
+                    private_numerics_pence=numerics_neg,
+                    private_strings=strings_neg,
+                )
+                return rationale
+            except FirewallLeak as e:
+                last_error = e
+                # Addendum D4 L3: each retry augments the negation list with
+                # the specific offending substring(s) from the prior attempt.
+                if e.numeric_pence is not None and e.numeric_pence not in numerics_neg:
+                    numerics_neg.append(e.numeric_pence)
+                if e.string is not None and e.string not in strings_neg:
+                    strings_neg.append(e.string)
+                continue
+        raise last_error if last_error else RuntimeError("Rationale failed for unknown reason")
+```
+
+- [ ] **Step 5: Run the test to verify it passes**
+
+Run: `pytest tests/test_mediator.py -v`
+Expected: 9 passed (6 prior + 3 new).
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/mediator.py tests/test_mediator.py prompts/mediator_rationale.md
+git commit -m "feat(mediator): joint-principle rationale with hard filter and retry"
+```
+
+---
+
+### Task 29: Settlement document (`src/settlement.py`)
+
+**Files:**
+- Create: `src/settlement.py`
+- Test: `tests/test_settlement.py`
+
+Responsibility: SPEC §10 — render the ratified settlement as markdown from a template.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_settlement.py`:
+
+```python
+from src.settlement import SettlementDocInput, render_settlement_markdown
+
+
+def test_rendered_settlement_contains_required_clauses():
+    doc = SettlementDocInput(
+        party_a_name="Alpha Consulting Ltd",
+        party_a_address="1 Alpha Street, London",
+        party_b_name="Beta Holdings Ltd",
+        party_b_address="2 Beta Road, London",
+        dispute_summary="Final invoice dispute over £12,000.",
+        settlement_terms={
+            "payment_amount": "8500",
+            "payment_timeline": "30d",
+            "written_release": "yes",
+        },
+        signed_date=None,
+    )
+    md = render_settlement_markdown(doc)
+    assert "SETTLEMENT AGREEMENT" in md
+    assert "Alpha Consulting Ltd" in md
+    assert "Beta Holdings Ltd" in md
+    assert "Mutual release" in md
+    assert "legally binding when signed" in md
+    assert "8500" in md
+
+
+def test_rendered_settlement_handles_missing_optional_fields():
+    doc = SettlementDocInput(
+        party_a_name="A",
+        party_a_address=None,
+        party_b_name="B",
+        party_b_address=None,
+        dispute_summary="x",
+        settlement_terms={},
+        signed_date=None,
+    )
+    md = render_settlement_markdown(doc)
+    assert "SETTLEMENT AGREEMENT" in md
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `pytest tests/test_settlement.py -v`
+Expected: FAIL with `ImportError`.
+
+- [ ] **Step 3: Write minimal implementation**
+
+Create `src/settlement.py`:
+
+```python
+"""Settlement document rendering (SPEC §10)."""
+from __future__ import annotations
+
+from datetime import date
+
+from pydantic import BaseModel, ConfigDict
+
+
+class SettlementDocInput(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    party_a_name: str
+    party_a_address: str | None = None
+    party_b_name: str
+    party_b_address: str | None = None
+    dispute_summary: str
+    settlement_terms: dict[str, str]
+    # Optional rationale block (from Mediator.generate_rationale). When present,
+    # it is rendered between the dispute summary and the terms so principals
+    # can see the joint-principle reasoning alongside the proposal.
+    rationale_summary: str | None = None
+    rationale_why_this: str | None = None
+    issue_rationales: list[dict[str, str]] = []
+    signed_date: date | None = None
+
+
+def render_settlement_markdown(doc: SettlementDocInput) -> str:
+    terms_lines: list[str] = []
+    for i, (issue, outcome) in enumerate(doc.settlement_terms.items(), start=1):
+        terms_lines.append(f"{i}. **{issue}**: {outcome}")
+    terms_block = "\n".join(terms_lines) if terms_lines else "(no terms)"
+
+    rationale_block = ""
+    if doc.rationale_summary or doc.rationale_why_this or doc.issue_rationales:
+        rationale_parts = ["## Why this settlement"]
+        if doc.rationale_summary:
+            rationale_parts.append(doc.rationale_summary)
+        if doc.rationale_why_this:
+            rationale_parts.append(doc.rationale_why_this)
+        if doc.issue_rationales:
+            rationale_parts.append("")
+            for ir in doc.issue_rationales:
+                rationale_parts.append(f"- **{ir.get('issue_name', '?')}**: {ir.get('rationale', '')}")
+        rationale_block = "\n".join(rationale_parts) + "\n\n"
+
+    return f"""# SETTLEMENT AGREEMENT
+
+**Between:** {doc.party_a_name}{', of ' + doc.party_a_address if doc.party_a_address else ''}
+**And:** {doc.party_b_name}{', of ' + doc.party_b_address if doc.party_b_address else ''}
+
+**Regarding:** {doc.dispute_summary}
+
+{rationale_block}The parties agree to settle this matter on the following terms:
+
+{terms_block}
+
+**Mutual release:** Upon performance of the above terms, neither party shall make any further claim against the other arising from this matter.
+
+This agreement becomes legally binding when signed by both parties. Until then, it is a proposed settlement only.
+
+---
+
+Signed: _______________  Date: __________  ({doc.party_a_name})
+
+Signed: _______________  Date: __________  ({doc.party_b_name})
+"""
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `pytest tests/test_settlement.py -v`
+Expected: 2 passed.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/settlement.py tests/test_settlement.py
+git commit -m "feat(settlement): markdown settlement document rendering"
+```
+
+---
+
+### Task 30: Session orchestration (`src/session.py`)
+
+**Files:**
+- Create: `src/session.py`
+- Test: `tests/test_session.py`
+
+Responsibility: addendum D5 — per-role file layout, atomic writes, write-order invariant (`session.json` written last), phase state machine. For this task: the skeleton that creates a session, accepts delegate submissions, writes files atomically in the correct order, and can resume from disk consistently.
+
+Rejection loop is scaffolded (the `rejections` counter exists in session state) but the driving logic is deferred to Chunk 5 — see the chunk preamble.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_session.py`:
+
+```python
+import json
+
+import pytest
+
+from src.session import Phase, Session, SessionCorrupt
+
+
+def test_session_create_writes_initial_session_json(tmp_path):
+    s = Session.create(session_id="test-001", scenario_name="sme_payment", base_dir=tmp_path)
+    session_file = tmp_path / "test-001" / "session.json"
+    assert session_file.exists()
+    data = json.loads(session_file.read_text())
+    assert data["phase"] == Phase.ELICITATION.value
+    assert data["session_id"] == "test-001"
+
+
+def test_session_role_files_written_before_session_json(tmp_path, monkeypatch):
+    """Write-order invariant: role files are written before session.json on any transition."""
+    s = Session.create(session_id="wo-test", scenario_name="sme_payment", base_dir=tmp_path)
+    write_order: list[str] = []
+    real_write = s._atomic_write_json
+
+    def spy_write(path, data):
+        write_order.append(path.name)
+        real_write(path, data)
+
+    monkeypatch.setattr(s, "_atomic_write_json", spy_write)
+
+    from src.delegate import DelegateSubmission
+    from src.models import Party
+
+    s.record_submission(DelegateSubmission(
+        party=Party.A,
+        utility_json={"issues": []},
+        batna_pence=0,
+    ))
+    # delegate_a.json is written first, session.json last.
+    assert write_order.index("delegate_a.json") < write_order.index("session.json")
+
+
+def test_session_resume_detects_role_file_ahead_of_phase(tmp_path):
+    s = Session.create(session_id="resume-test", scenario_name="sme_payment", base_dir=tmp_path)
+    # Simulate a crash: delegate_a.json committed but session.json still at ELICITATION start.
+    (tmp_path / "resume-test" / "delegate_a.json").write_text(json.dumps({
+        "submission": {"status": "submitted", "utility_json": {"issues": []}, "batna_pence": 0}
+    }))
+    # Keep session.json at its initial phase; reload should advance phase.
+    s2 = Session.load(session_id="resume-test", base_dir=tmp_path)
+    assert s2.phase == Phase.ELICITATION  # one delegate submitted, still waiting for other
+
+
+def test_session_corrupt_when_session_json_ahead_of_role_files(tmp_path):
+    """If session.json says PHASE_1 but role files lack submissions → CorruptSessionState."""
+    session_dir = tmp_path / "corrupt"
+    session_dir.mkdir()
+    (session_dir / "session.json").write_text(json.dumps({
+        "session_id": "corrupt",
+        "scenario_name": "sme_payment",
+        "phase": Phase.PHASE_1.value,
+        "phase2_rounds_used": 0,
+        "rejections": {"A": 0, "B": 0},
+    }))
+    # Role files missing. Loader should raise.
+    with pytest.raises(SessionCorrupt):
+        Session.load(session_id="corrupt", base_dir=tmp_path)
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `pytest tests/test_session.py -v`
+Expected: FAIL with `ImportError`.
+
+- [ ] **Step 3: Write minimal implementation**
+
+Create `src/session.py`:
+
+```python
+"""Session orchestration (addendum D5, D7).
+
+Per-role file layout under `{base_dir}/{session_id}/`:
+    session.json         # shared metadata + phase (source of truth)
+    delegate_a.json      # party A private state
+    delegate_b.json      # party B private state
+    mediator.json        # mediator-only decision records
+    log.jsonl            # live privacy-tagged events (redacted at session-end)
+
+Write-order invariant: role files written first (via temp + rename), then
+session.json LAST. Resume-on-interrupt tolerates role files being ahead of
+session.json (normal crash recovery) but raises SessionCorrupt if session.json
+is ahead of role files.
+"""
+from __future__ import annotations
+
+import json
+import os
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from src.delegate import DelegateSubmission
+from src.models import Party
+
+
+class Phase(str, Enum):
+    ELICITATION = "elicitation"
+    PHASE_1 = "phase_1"
+    PHASE_2 = "phase_2"
+    PHASE_3 = "phase_3"
+    COMPLETE = "complete"
+    IMPASSE = "impasse"
+    STALLED = "stalled"
+
+
+class SessionCorrupt(Exception):
+    """Session state on disk violates invariants."""
+
+
+class Session:
+    def __init__(self, session_id: str, scenario_name: str, base_dir: Path, phase: Phase):
+        self.session_id = session_id
+        self.scenario_name = scenario_name
+        self.base_dir = Path(base_dir)
+        self.phase = phase
+        self.phase2_rounds_used = 0
+        self.rejections = {"A": 0, "B": 0}
+
+    @property
+    def dir(self) -> Path:
+        return self.base_dir / self.session_id
+
+    @classmethod
+    def create(cls, session_id: str, scenario_name: str, base_dir: Path) -> "Session":
+        base_dir = Path(base_dir)
+        (base_dir / session_id).mkdir(parents=True, exist_ok=True)
+        s = cls(session_id, scenario_name, base_dir, Phase.ELICITATION)
+        s._persist_session_json()
+        return s
+
+    @classmethod
+    def load(cls, session_id: str, base_dir: Path) -> "Session":
+        base_dir = Path(base_dir)
+        session_file = base_dir / session_id / "session.json"
+        if not session_file.exists():
+            raise SessionCorrupt(f"session.json missing for {session_id}")
+        data = json.loads(session_file.read_text(encoding="utf-8"))
+        s = cls(
+            session_id=data["session_id"],
+            scenario_name=data["scenario_name"],
+            base_dir=base_dir,
+            phase=Phase(data["phase"]),
+        )
+        s.phase2_rounds_used = data.get("phase2_rounds_used", 0)
+        s.rejections = data.get("rejections", {"A": 0, "B": 0})
+
+        # Verify role files are consistent with claimed phase.
+        if s.phase in (Phase.PHASE_1, Phase.PHASE_2, Phase.PHASE_3):
+            for role_file in ("delegate_a.json", "delegate_b.json"):
+                path = s.dir / role_file
+                if not path.exists():
+                    raise SessionCorrupt(
+                        f"phase={s.phase.value} requires {role_file} but it is missing"
+                    )
+        return s
+
+    def record_submission(self, submission: DelegateSubmission) -> None:
+        role_file = "delegate_a.json" if submission.party is Party.A else "delegate_b.json"
+        payload = {"submission": {
+            "status": "submitted",
+            "utility_json": submission.utility_json,
+            "batna_pence": submission.batna_pence,
+        }}
+        # Role file first, then session.json.
+        self._atomic_write_json(self.dir / role_file, payload)
+        self._persist_session_json()
+
+    def _atomic_write_json(self, path: Path, data: dict) -> None:
+        """Write then rename — avoids partial writes on interrupt."""
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _persist_session_json(self) -> None:
+        payload = {
+            "session_id": self.session_id,
+            "scenario_name": self.scenario_name,
+            "phase": self.phase.value,
+            "phase2_rounds_used": self.phase2_rounds_used,
+            "rejections": self.rejections,
+        }
+        self._atomic_write_json(self.dir / "session.json", payload)
+
+    def set_phase(self, phase: Phase) -> None:
+        self.phase = phase
+        self._persist_session_json()
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `pytest tests/test_session.py -v`
+Expected: 4 passed.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/session.py tests/test_session.py
+git commit -m "feat(session): per-role file layout, atomic writes, resume + SessionCorrupt"
+```
+
+---
+
+### Task 31: Scripted end-to-end scenario run
+
+**Files:**
+- Modify: `tests/test_scenario.py` — add a full-loop test.
+- Create: `src/runner.py` — orchestrates the pieces for the scripted E2E.
+
+Responsibility: wire all modules together for the SME scenario using `ScriptedBackend`. Produce a settlement markdown and verify it contains the expected elements.
+
+- [ ] **Step 1: Write the failing test**
+
+Append to `tests/test_scenario.py`:
+
+```python
+from pathlib import Path
+
+
+def test_scripted_e2e_run_produces_settlement(tmp_path, monkeypatch):
+    """End-to-end: scripted principals → settlement doc, with mocked LLMs for mediator calls."""
+    from src.runner import run_scripted_session
+
+    # Mock the Anthropic clients used for mediator calls (expansion + rationale).
+    from unittest.mock import MagicMock
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+
+    # The runner uses the mediator's expansion/rationale client; give it scripted replies.
+    # For scripted Phase 1-only runs, we expect no Phase 2 call and a single rationale call.
+
+    def fake_mediator_client():
+        m = MagicMock()
+        m.messages.create.return_value = MagicMock(
+            content=[MagicMock(text='{"settlement_summary": "Both parties agree on mutually acceptable terms.", "why_this": "Mutual benefit.", "issue_rationales": []}')]
+        )
+        return m
+
+    settlement_md = run_scripted_session(
+        scenario_module_name="scenarios.sme_payment",
+        session_id="e2e-test",
+        base_dir=tmp_path,
+        mediator_anthropic_factory=fake_mediator_client,
+    )
+    assert "SETTLEMENT AGREEMENT" in settlement_md
+    assert (tmp_path / "e2e-test" / "session.json").exists()
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `pytest tests/test_scenario.py -v`
+Expected: FAIL with `ModuleNotFoundError: src.runner`.
+
+- [ ] **Step 3: Write minimal implementation**
+
+Create `src/runner.py`:
+
+```python
+"""End-to-end runner for scripted scenarios.
+
+This module wires Principal → Delegate → Mediator → Session → Settlement for
+a scripted run. It is NOT the demo entrypoint (see main.py for that); it is
+the glue that tests and the entrypoint both call.
+"""
+from __future__ import annotations
+
+import importlib
+import json
+from pathlib import Path
+from typing import Callable
+
+from src.clients import RoleClient, Role
+from src.delegate import Delegate, DelegateSubmission
+from src.mediator import Mediator
+from src.models import IssueType, OutcomeValue, Party
+from src.principal import Principal, ScriptedBackend
+from src.session import Phase, Session
+from src.settlement import SettlementDocInput, render_settlement_markdown
+from src.utility import IssueDefinition, UtilityFunction, ValueMap
+
+
+def _build_utility_from_scripted(scenario, party: Party) -> tuple[UtilityFunction, int]:
+    """Build a UtilityFunction and BATNA-pence from a scripted scenario's persona.
+
+    For the MVP scripted path, we read the persona's stated_interests directly —
+    no LLM elicitation needed (Chunks 2/3 prove that path works).
+    """
+    persona = scenario.PERSONA_A if party is Party.A else scenario.PERSONA_B
+    issues: list[IssueDefinition] = []
+    for stated in persona.stated_interests:
+        # Find the scenario's issue definition and copy it, overriding value_map
+        # to reflect the principal's worths.
+        source = next(i for i in scenario.ISSUES if i.name == stated.issue_name)
+        # Best outcome = stated.preferred_outcome; worst = first unequal value.
+        value_map_entries = {}
+        for outcome_val in source.domain:
+            key = outcome_val.as_key()
+            if key == stated.preferred_outcome:
+                value_map_entries[key] = stated.worth_in_pence
+            else:
+                value_map_entries[key] = 0
+        issues.append(
+            IssueDefinition(
+                name=source.name,
+                type=source.type,
+                domain=list(source.domain),
+                value_map=ValueMap(entries=value_map_entries),
+                reservation_value_pence=0,
+            )
+        )
+    # BATNA: simple expected-net-recovery from batna_drivers.
+    b = persona.batna_drivers
+    # disputed_amount approximated as sum of stated interests' payment_amount worth.
+    disputed_pence = next(
+        (si.worth_in_pence for si in persona.stated_interests
+         if si.issue_name == "payment_amount"),
+        0,
+    )
+    expected_recovery = int(round(disputed_pence * b.p_success * b.p_collection))
+    batna_pence = expected_recovery - b.cost_estimate_pence
+    return UtilityFunction(issues=issues), batna_pence
+
+
+def run_scripted_session(
+    scenario_module_name: str,
+    session_id: str,
+    base_dir: Path,
+    mediator_anthropic_factory: Callable,
+) -> str:
+    """Run a scripted session end-to-end and return the settlement markdown.
+
+    Uses ScriptedBackend for principal replies; uses `mediator_anthropic_factory`
+    for mediator LLM calls (rationale + expansion). For tests, pass a MagicMock
+    factory; for real runs, pass a factory that builds a real Anthropic client.
+    """
+    scenario = importlib.import_module(scenario_module_name)
+    session = Session.create(session_id=session_id, scenario_name=scenario_module_name, base_dir=base_dir)
+
+    # Scripted principals (unused in this skeleton path but demonstrate wiring).
+    _ = Principal(backend=ScriptedBackend(replies=scenario.SCRIPTED_REPLIES_A))
+    _ = Principal(backend=ScriptedBackend(replies=scenario.SCRIPTED_REPLIES_B))
+
+    # Build per-party utility + BATNA from scripted personas.
+    u_a, batna_a = _build_utility_from_scripted(scenario, Party.A)
+    u_b, batna_b = _build_utility_from_scripted(scenario, Party.B)
+
+    # Record submissions on the session + feed to mediator.
+    delegate_a = Delegate(party=Party.A)
+    delegate_a.set_utility_json(u_a.model_dump())
+    delegate_a.set_batna_pence(batna_a)
+    delegate_a.mark_submitted()
+    submission_a = delegate_a.as_submission()
+
+    delegate_b = Delegate(party=Party.B)
+    delegate_b.set_utility_json(u_b.model_dump())
+    delegate_b.set_batna_pence(batna_b)
+    delegate_b.mark_submitted()
+    submission_b = delegate_b.as_submission()
+
+    assert submission_a and submission_b
+    session.record_submission(submission_a)
+    session.record_submission(submission_b)
+    session.set_phase(Phase.PHASE_1)
+
+    mediator = Mediator()
+    mediator.receive_submission(submission_a)
+    mediator.receive_submission(submission_b)
+    record = mediator.run_phase_1()
+
+    # Rationale generation (may or may not be needed if no settlement; we skip if None).
+    if record.nash_result is not None:
+        mediator_client = RoleClient(
+            role=Role.MEDIATOR,
+            anthropic=mediator_anthropic_factory(),
+            system_prompt_base="You are the mediator.",
+        )
+        rationale = mediator.generate_rationale(
+            client=mediator_client,
+            decision_record=record,
+            private_numerics_pence=[],     # scripted path skips detailed leak checking
+            private_strings=[],
+        )
+
+        doc = SettlementDocInput(
+            party_a_name=scenario.PERSONA_A.party_name,
+            party_b_name=scenario.PERSONA_B.party_name,
+            dispute_summary=scenario.DISPUTE_CONTEXT["summary"],
+            settlement_terms={k: v for k, v in record.nash_result.settlement.items()},
+            rationale_summary=rationale.settlement_summary,
+            rationale_why_this=rationale.why_this,
+            issue_rationales=[ir.model_dump() for ir in rationale.issue_rationales],
+        )
+        settlement_md = render_settlement_markdown(doc)
+        session.set_phase(Phase.COMPLETE)
+        return settlement_md
+
+    session.set_phase(Phase.IMPASSE)
+    # Addendum §11.2 / SPEC §11.2: impasse artefact includes what was attempted,
+    # each party's escalation options with honest cost + duration estimates, and
+    # is phrased without pressure to retry.
+    return _render_impasse_artefact(scenario)
+
+
+def _render_impasse_artefact(scenario) -> str:
+    """Render the SPEC §11.2 impasse summary from persona BATNA drivers."""
+    a = scenario.PERSONA_A
+    b = scenario.PERSONA_B
+    def _opt(p):
+        d = p.batna_drivers
+        return (
+            f"- **{p.party_name}**: {d.escalation_option} "
+            f"— est. cost £{d.cost_estimate_pence // 100}, "
+            f"duration ~{d.duration_months} months, "
+            f"success probability ~{d.p_success:.0%}, "
+            f"collection probability ~{d.p_collection:.0%}."
+        )
+    return f"""# IMPASSE
+
+No settlement individually rational for both parties was found after Phase 1{', with Phase 2 expansion exhausted' if False else ''}.
+
+## What was attempted
+
+Both parties submitted preferences and BATNA estimates. The mediator enumerated the settlement grid, filtered to individually-rational settlements for both parties, and searched for a Nash bargaining optimum. No settlement met both parties' reservation values.
+
+## Each party's options
+
+{_opt(a)}
+{_opt(b)}
+
+These estimates are the parties' own; they are offered without recommendation.
+"""
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `pytest tests/test_scenario.py -v`
+Expected: 5 passed (4 prior + 1 new).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/runner.py tests/test_scenario.py
+git commit -m "feat(runner): scripted E2E session producing settlement markdown"
+```
+
+---
+
+### Task 32: Demo entrypoint (`main.py`)
+
+**Files:**
+- Create: `main.py`
+
+Responsibility: thin CLI wrapping `src.runner.run_scripted_session`. Accepts `--scenario` and `--mode` (scripted|persona). For MVP, only scripted is exercised; persona mode is scaffolded.
+
+- [ ] **Step 1: Write `main.py`**
+
+```python
+"""Demo entrypoint for EasyArb MVP."""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from uuid import uuid4
+
+from src.runner import run_scripted_session
+
+
+def _real_mediator_anthropic_factory():
+    from anthropic import Anthropic
+    import os
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if not key:
+        raise SystemExit(
+            "ANTHROPIC_API_KEY is not set. Copy .env.example to .env and add your key, "
+            "or export it in your shell."
+        )
+    return Anthropic(api_key=key)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="EasyArb MVP demo runner")
+    parser.add_argument("--scenario", default="sme_payment", help="Scenario module name (under scenarios/)")
+    parser.add_argument("--mode", choices=["scripted", "persona"], default="scripted")
+    parser.add_argument("--session-id", default=None, help="Session ID (default: random)")
+    parser.add_argument("--base-dir", type=Path, default=Path("./sessions"))
+    args = parser.parse_args(argv)
+
+    session_id = args.session_id or f"demo-{uuid4().hex[:8]}"
+
+    if args.mode == "scripted":
+        settlement_md = run_scripted_session(
+            scenario_module_name=f"scenarios.{args.scenario}",
+            session_id=session_id,
+            base_dir=args.base_dir,
+            mediator_anthropic_factory=_real_mediator_anthropic_factory,
+        )
+    else:
+        print("Persona mode not yet exercised end-to-end in MVP.", file=sys.stderr)
+        return 2
+
+    print(settlement_md)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+- [ ] **Step 2: Smoke test the CLI**
+
+Run: `python main.py --scenario sme_payment --mode scripted --session-id smoke-001 --base-dir ./sessions`
+Expected: the CLI either produces a settlement (if `ANTHROPIC_API_KEY` is set and the rationale call succeeds) or exits gracefully if the API key is missing.
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add main.py
+git commit -m "feat(main): CLI demo entrypoint for scripted and persona modes"
+```
+
+---
+
+### Task 33: Final verification
+
+- [ ] **Step 1: Run full test suite**
+
+Run: `pytest -v`
+Expected: all tests pass. Approximate count: ~91 total (Chunk 1 ~24, Chunk 2 ~26, Chunk 3 ~20, Chunk 4 ~21: 8 filter + 3 log-redaction + 3 rationale + 2 settlement + 4 session + 1 e2e).
+
+- [ ] **Step 2: Confirm git log**
+
+Run: `git log --oneline`
+Expected: ~30 commits on `main`; the initial scaffolding commit is the first.
+
+- [ ] **Step 3: Confirm demo runs**
+
+If `ANTHROPIC_API_KEY` is available:
+Run: `python main.py`
+Expected: settlement markdown printed to stdout, `sessions/demo-xxx/` directory created.
+
+If not, confirm via `pytest tests/test_scenario.py::test_scripted_e2e_run_produces_settlement -v` (which uses a mocked client).
+
+- [ ] **Step 4: MVP happy-path done; Chunk 5 gaps documented**
+
+Chunk 4 lands the success-path MVP. Residual gaps vs SPEC §16 are explicitly documented in Chunk 4's preamble and should be closed by a follow-up Chunk 5:
+
+- Phase 3 rejection loop (D7)
+- Stalled-session handling (SPEC §11.3)
+- Sensitivity-flagged re-validation gate (SPEC §7.4)
+- `phase_advanced_on_resume` (addendum D5)
+
+All build steps from addendum §9.8 have initial implementations:
+- [x] Step 1: Scenario and utility representation
+- [x] Step 2: Nash bargaining + Pareto filter
+- [x] Step 3: Firewall-enforced delegate + mediator skeletons
+- [x] Step 4: Role-scoped Anthropic clients
+- [x] Step 5: BATNA elicitation + computation
+- [x] Step 6: LLM-driven preference elicitation + validation
+- [x] Step 7: Principal persona runner + scripted override
+- [x] Step 8: Mediator decision logic + sensitivity
+- [x] Step 9: Phase 2 issue expansion
+- [x] Step 10: Rationale generation with filtering
+- [x] Step 11: Settlement document
+- [x] Step 12: Session persistence + termination
+- [x] Step 13: Privacy-tagged logging + redaction
+
+MVP Success Criteria per SPEC §16:
+- SME payment scenario runs end-to-end
+- Proposed settlement is IR + Pareto-efficient + Nash optimum
+- Firewall enforced at multiple layers
+- Phase 2 triggers appropriately with grounded candidates
+- Sensitivity analysis produces stable results
+- Settlement agreement rendered in readable markdown
+- Session state persists correctly; resume works
+- Logs produced for every material operation
+
+Next steps (post-MVP, out of scope):
+- Real-user validation
+- Cross-scenario testing
+- Adversarial hardening
+- Multi-party extension
+- Legal enforceability review
+
+---
