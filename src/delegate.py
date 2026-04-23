@@ -170,11 +170,10 @@ def elicit_preferences(
     last_error: Exception | None = None
     for attempt in range(MAX_ELICITATION_RETRIES):
         response = client.anthropic.messages.create(
-            model="claude-opus-4-7",
+            model="claude-sonnet-4-6",
             max_tokens=4096,
             system=client.system_prompt_base,
             messages=messages,
-            temperature=0.2,
         )
         text = response.content[0].text
         messages.append({"role": "assistant", "content": text})

@@ -292,11 +292,10 @@ class Mediator:
                 .replace("{{negation_strings}}", json.dumps(strings_neg))
             )
             response = client.anthropic.messages.create(
-                model="claude-opus-4-7",
+                model="claude-sonnet-4-6",
                 max_tokens=2048,
                 system=client.system_prompt_base,
                 messages=[{"role": "user", "content": filled}],
-                temperature=0.2,
             )
             text = response.content[0].text
             try:

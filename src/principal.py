@@ -76,10 +76,9 @@ class PersonaBackend:
             .replace("{{question}}", question)
         )
         response = self._client.anthropic.messages.create(
-            model="claude-opus-4-7",
+            model="claude-sonnet-4-6",
             max_tokens=1024,
             system=self._client.system_prompt_base,
             messages=[{"role": "user", "content": filled}],
-            temperature=0.2,
         )
         return response.content[0].text

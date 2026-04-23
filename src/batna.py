@@ -89,11 +89,10 @@ def elicit_batna(
     last_error: Exception | None = None
     for attempt in range(MAX_ELICITATION_RETRIES):
         response = client.anthropic.messages.create(
-            model="claude-opus-4-7",
+            model="claude-sonnet-4-6",
             max_tokens=2048,
             system=client.system_prompt_base,
             messages=messages,
-            temperature=0.2,
         )
         text = response.content[0].text
         # Always record the assistant turn so retries alternate user/assistant.
