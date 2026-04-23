@@ -1,0 +1,10 @@
+{# Inputs: active_role (string) #}
+{% if active_role == "party_a" %}
+  <span class="text-xs font-medium rounded px-2 py-0.5 bg-rose-100 text-rose-700">Party A</span>
+{% elif active_role == "party_b" %}
+  <span class="text-xs font-medium rounded px-2 py-0.5 bg-sky-100 text-sky-700">Party B</span>
+{% elif active_role == "sealed" %}
+  <span class="text-xs font-medium rounded px-2 py-0.5 bg-emerald-100 text-emerald-700">Mediated</span>
+{% else %}
+  <span class="text-xs font-medium rounded px-2 py-0.5 bg-stone-100 text-stone-600">Shared context</span>
+{% endif %}

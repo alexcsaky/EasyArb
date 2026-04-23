@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}EasyArb — pilot{% endblock %}</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://unpkg.com/htmx.org@1.9.12"></script>
+<link rel="stylesheet" href="/static/custom.css">
+</head>
+<body class="min-h-screen bg-stone-50 text-stone-800 antialiased">
+<header class="border-b border-stone-200 bg-white">
+  <div class="mx-auto max-w-3xl px-6 py-3 flex items-center justify-between">
+    <div class="font-semibold tracking-tight">EasyArb <span class="text-stone-400 text-sm font-normal">· pilot</span></div>
+    {% block role_badge %}{% endblock %}
+  </div>
+  {% block progress_bar %}{% endblock %}
+</header>
+<main class="mx-auto max-w-3xl px-6 py-8">
+  {% block content %}{% endblock %}
+</main>
+</body>
+</html>

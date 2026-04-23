@@ -1,0 +1,23 @@
+{#
+  Inputs: name, label, kind ("text"|"number"|"textarea"|"select"), value, options (for select), placeholder, help
+#}
+<label class="block mb-5">
+  <span class="block mb-1 text-sm font-medium text-stone-700">{{ label }}</span>
+  {% if kind == "textarea" %}
+    <textarea name="{{ name }}" rows="3"
+      class="w-full rounded border border-stone-300 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+      placeholder="{{ placeholder or '' }}">{{ value or '' }}</textarea>
+  {% elif kind == "select" %}
+    <select name="{{ name }}"
+      class="w-full rounded border border-stone-300 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-400">
+      {% for opt in options %}
+        <option value="{{ opt.value }}" {% if value == opt.value %}selected{% endif %}>{{ opt.label }}</option>
+      {% endfor %}
+    </select>
+  {% else %}
+    <input type="{{ kind or 'text' }}" name="{{ name }}" value="{{ value if value is not none else '' }}"
+      class="w-full rounded border border-stone-300 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+      placeholder="{{ placeholder or '' }}">
+  {% endif %}
+  {% if help %}<span class="block mt-1 text-xs text-stone-500">{{ help }}</span>{% endif %}
+</label>
