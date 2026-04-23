@@ -33,3 +33,10 @@ def test_enumerate_raises_if_budget_exceeded():
 def test_enumerate_budget_parameter_default_is_500k():
     from src.nash import DEFAULT_GRID_BUDGET
     assert DEFAULT_GRID_BUDGET == 500_000
+
+
+def test_enumerate_raises_eagerly_not_lazily():
+    """Budget guard fires on call, not on first iteration."""
+    issues = [_binary_issue(f"i{k}", "a", "b") for k in range(20)]   # 2^20 > 500k
+    with pytest.raises(GridTooLarge):
+        enumerate_grid(issues, budget=500_000)   # note: NOT wrapped in list()

@@ -25,8 +25,8 @@ def enumerate_grid(
 ) -> Iterator[dict[str, str]]:
     """Yield every settlement (as dict of issue_name -> outcome_key) in the grid.
 
-    Checks projected size against `budget` before enumeration; raises
-    GridTooLarge if exceeded.
+    Checks projected size against `budget` EAGERLY on call; raises GridTooLarge
+    at call time (not at first iteration) if exceeded.
     """
     size = 1
     for issue in issues:
@@ -36,6 +36,10 @@ def enumerate_grid(
             f"Grid size {size} exceeds budget {budget}; "
             f"{len(issues)} issues, domains {[len(i.domain) for i in issues]}"
         )
+    return _enumerate_grid_iter(issues)
+
+
+def _enumerate_grid_iter(issues: list[IssueDefinition]) -> Iterator[dict[str, str]]:
     domains = [[v.as_key() for v in issue.domain] for issue in issues]
     names = [issue.name for issue in issues]
     for combo in product(*domains):
