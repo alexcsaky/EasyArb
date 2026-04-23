@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>EasyArb level-up — wizard flow</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1.5rem; color: #1f2937; background: #fafaf9; line-height: 1.5; }
+  h2 { margin-top: 0; }
+  .subtitle { color: #6b7280; margin-top: -0.5rem; }
+  .label { text-transform: uppercase; font-size: 0.75rem; letter-spacing: 0.05em; color: #6b7280; margin-top: 1.5rem; margin-bottom: 0.5rem; font-weight: 600; }
+  .mockup { background: white; border: 1px solid #e5e7eb; border-radius: 10px; box-shadow: 0 1px 2px rgba(0,0,0,0.04); }
+  .mockup-body { padding: 1rem; }
+  .row { padding: 0.6rem 0.9rem; border-radius: 6px; margin-bottom: 0.5rem; }
+  .stage-1 { background: #eef2ff; }
+  .stage-2 { background: #fef3f2; border-left: 4px solid #f87171; }
+  .stage-3 { background: #f5f3ff; border: 2px dashed #8b5cf6; text-align: center; padding: 1.2rem; }
+  .stage-4 { background: #eff6ff; border-left: 4px solid #60a5fa; }
+  .stage-5 { background: #ecfdf5; border-left: 4px solid #10b981; }
+  .emoji { font-size: 1.4rem; margin-bottom: 0.5rem; }
+  .note { color: #6b7280; margin-top: 0.5rem; font-size: 0.95rem; }
+  .note-small { color: #6b7280; font-size: 0.85rem; }
+</style>
+</head>
+<body>
+
+<h2>Wizard flow — 14 screens end-to-end</h2>
+<p class="subtitle">Target duration: ~15-20 min with real input, ~2 min via autofill.</p>
+
+<div class="label">Stage 1 — Intro &amp; shared context (3 screens)</div>
+<div class="mockup"><div class="mockup-body">
+  <div class="row stage-1"><b>1. Welcome.</b> What EasyArb does, what the next 15 min looks like. Single CTA "Start".</div>
+  <div class="row stage-1"><b>2. About your dispute.</b> Party A name • Party B name • One-line dispute summary • Disputed £ amount.</div>
+  <div class="row stage-1"><b>3. Who are you right now? (Party A intro).</b> "You'll fill in Party A's side first. Their answers are private to their delegate and will be sealed." + <b>[Autofill as Party A]</b> button.</div>
+</div></div>
+
+<div class="label">Stage 2 — Party A elicitation (5 screens)</div>
+<div class="mockup"><div class="mockup-body">
+  <div class="row stage-2"><b>4. Payment preferences.</b> Preferred amount (slider £0 → disputed max). Walk-away amount. Why this figure? (short free-text).</div>
+  <div class="row stage-2"><b>5. Timeline &amp; other issues.</b> Radio groups: when paid by (immediate / 30d / 60d / 90d) • interest (none / statutory / negotiated) • written release (yes/no). Plus £-worth slider per issue.</div>
+  <div class="row stage-2"><b>6. BATNA — if this doesn't settle.</b> What would you do? (small-claims / arbitration / walk away). Expected cost £, duration (months), % chance of winning, % chance of collecting. Helper text for "don't know".</div>
+  <div class="row stage-2"><b>7. Sanity check.</b> 2-3 pairwise scenarios generated from your answers: "Given what you said, you'd prefer A over B — does that feel right?" Option to revise.</div>
+  <div class="row stage-2"><b>8. Confirm &amp; seal Party A.</b> Summary card. CTA "Seal and continue to Party B."</div>
+</div></div>
+
+<div class="label">Stage 3 — Firewall transition (1 screen)</div>
+<div class="mockup"><div class="mockup-body">
+  <div class="row stage-3">
+    <div class="emoji">🔒</div>
+    <div><b>9. Party A's side is now sealed.</b></div>
+    <div class="note">"Their answers are private to their delegate. Party B's side will be captured fresh — none of Party A's numbers will appear. You'll now play Party B."</div>
+    <div class="note-small">Clean slate. Progress bar resets to the Party B phase.</div>
+  </div>
+</div></div>
+
+<div class="label">Stage 4 — Party B elicitation (4 screens)</div>
+<div class="mockup"><div class="mockup-body">
+  <div class="row stage-4"><b>10. Party B intro.</b> Same as screen 3, but "Playing Party B". <b>[Autofill as Party B]</b> button.</div>
+  <div class="row stage-4"><b>11. Payment &amp; other issues.</b> Same form as 4+5, mirror side.</div>
+  <div class="row stage-4"><b>12. BATNA.</b> Same shape as 6.</div>
+  <div class="row stage-4"><b>13. Sanity check &amp; seal Party B.</b> CTA "Run mediation."</div>
+</div></div>
+
+<div class="label">Stage 5 — Mediate &amp; reveal (1 screen)</div>
+<div class="mockup"><div class="mockup-body">
+  <div class="row stage-5"><b>14. Settlement.</b> Rationale summary at the top ("Why this settlement"). Proposed terms as a numbered list. Download markdown • Copy link. Impasse/stall variants render the §11 artefacts instead.</div>
+</div></div>
+
+<p class="subtitle" style="margin-top:1.2rem">Progress bar across the top. Back button on every screen (except the firewall transition — that's one-way). Autofill available on screens 3 and 10 only.</p>
+
+</body>
+</html>
