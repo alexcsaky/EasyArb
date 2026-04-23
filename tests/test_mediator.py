@@ -77,3 +77,101 @@ def test_mediator_phase1_returns_no_settlement_record_when_ir_empty(pence):
     assert record.ir_size == 0
     assert record.pareto_ir_size == 0
     assert record.phase2_rounds_used == 0
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 tests
+# ---------------------------------------------------------------------------
+from unittest.mock import MagicMock
+
+from src.clients import Role, RoleClient
+from src.issue_expansion import Candidate
+
+
+def _fake_mediator_client_returning(candidates_json):
+    fake = MagicMock()
+    fake.messages.create.return_value = MagicMock(content=[MagicMock(text=candidates_json)])
+    return RoleClient(role=Role.MEDIATOR, anthropic=fake, system_prompt_base="x")
+
+
+def test_mediator_runs_phase_2_and_augments_nash_settlement(pence):
+    """Phase 2: a candidate accepted bilaterally must actually appear in the
+    re-run Nash settlement — not just in an issue list."""
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A,
+        utility_json=_simple_utility_dump("x", pence(10)),
+        batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B,
+        utility_json=_simple_utility_dump("x", pence(10)),
+        batna_pence=0,
+    ))
+    candidates_json = '{"candidates": [{"issue_name": "retainer", "neutral_description": "Resume retainer?", "grounding": "both", "proposed_domain": ["no", "yes"]}]}'
+    expansion_client = _fake_mediator_client_returning(candidates_json)
+
+    def interest_resolver(candidate: Candidate):
+        return {
+            Party.A: {"interested": True, "worth_pence": pence(1000)},
+            Party.B: {"interested": True, "worth_pence": pence(800)},
+        }
+
+    record_after = m.run_phase_2(
+        expansion_client=expansion_client,
+        interest_resolver=interest_resolver,
+    )
+    assert record_after.nash_result is not None
+    assert "retainer" in record_after.nash_result.settlement
+    # Best-outcome "yes" (last in domain) should be picked.
+    assert record_after.nash_result.settlement["retainer"] == "yes"
+    assert record_after.phase2_rounds_used == 1
+
+
+def test_mediator_drops_phase2_candidate_without_bilateral_interest(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A,
+        utility_json=_simple_utility_dump("x", pence(10)),
+        batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B,
+        utility_json=_simple_utility_dump("x", pence(10)),
+        batna_pence=0,
+    ))
+    candidates_json = '{"candidates": [{"issue_name": "retainer", "neutral_description": "x", "grounding": "both", "proposed_domain": ["no", "yes"]}]}'
+    expansion_client = _fake_mediator_client_returning(candidates_json)
+
+    def interest_resolver(candidate: Candidate):
+        return {
+            Party.A: {"interested": True, "worth_pence": pence(1000)},
+            Party.B: {"interested": False, "worth_pence": 0},
+        }
+
+    record_after = m.run_phase_2(expansion_client=expansion_client, interest_resolver=interest_resolver)
+    assert record_after.nash_result is not None
+    assert "retainer" not in record_after.nash_result.settlement
+
+
+def test_mediator_phase_2_round_cap_raises_on_third_call(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A, utility_json=_simple_utility_dump("x", pence(10)), batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B, utility_json=_simple_utility_dump("x", pence(10)), batna_pence=0,
+    ))
+    empty = '{"candidates": []}'
+
+    def none_interested(_c: Candidate):
+        return {Party.A: {"interested": False, "worth_pence": 0},
+                Party.B: {"interested": False, "worth_pence": 0}}
+
+    client1 = _fake_mediator_client_returning(empty)
+    m.run_phase_2(expansion_client=client1, interest_resolver=none_interested)
+    client2 = _fake_mediator_client_returning(empty)
+    m.run_phase_2(expansion_client=client2, interest_resolver=none_interested)
+    client3 = _fake_mediator_client_returning(empty)
+    with pytest.raises(RuntimeError, match="cap reached"):
+        m.run_phase_2(expansion_client=client3, interest_resolver=none_interested)
