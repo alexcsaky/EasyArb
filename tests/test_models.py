@@ -24,3 +24,10 @@ def test_outcome_value_wraps_string_or_int():
 def test_outcome_value_rejects_floats():
     with pytest.raises(ValidationError):
         OutcomeValue.from_raw(12000.5)
+
+
+def test_outcome_value_rejects_bools():
+    with pytest.raises(ValidationError):
+        OutcomeValue.from_raw(True)
+    with pytest.raises(ValidationError):
+        OutcomeValue.from_raw(False)

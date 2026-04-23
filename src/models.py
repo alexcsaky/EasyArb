@@ -5,7 +5,6 @@ imported from anywhere without circular-import risk.
 """
 from __future__ import annotations
 
-from decimal import Decimal
 from enum import Enum
 from typing import Union
 
@@ -31,7 +30,7 @@ class OutcomeValue(BaseModel):
     model_config = ConfigDict(frozen=True)
     raw: Union[str, int]
 
-    @field_validator("raw")
+    @field_validator("raw", mode="before")
     @classmethod
     def _reject_floats(cls, v):
         if isinstance(v, bool):  # bools are ints in Python
