@@ -19,7 +19,7 @@ class ValueMap(BaseModel):
     model_config = ConfigDict(frozen=True)
     entries: dict[str, int]
 
-    @field_validator("entries")
+    @field_validator("entries", mode="before")
     @classmethod
     def _reject_float_values(cls, v: dict):
         for key, val in v.items():

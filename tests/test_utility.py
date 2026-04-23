@@ -49,3 +49,10 @@ def test_utility_function_total_contribution(pence):
 def test_utility_function_rejects_float_contributions():
     with pytest.raises(ValidationError):
         ValueMap(entries={"a": 1.5, "b": 0})
+
+
+def test_value_map_rejects_bool_contributions():
+    with pytest.raises(ValidationError):
+        ValueMap(entries={"a": True, "b": 0})
+    with pytest.raises(ValidationError):
+        ValueMap(entries={"a": False, "b": 0})
