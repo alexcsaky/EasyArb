@@ -7,6 +7,14 @@ from pathlib import Path
 from unittest.mock import MagicMock
 from uuid import uuid4
 
+# Auto-load .env if present — so ANTHROPIC_API_KEY in .env works without
+# exporting in the shell. Silent no-op if the file is missing.
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 from src.runner import run_scripted_session
 
 
