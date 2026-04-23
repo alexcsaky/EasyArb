@@ -40,3 +40,56 @@ def test_enumerate_raises_eagerly_not_lazily():
     issues = [_binary_issue(f"i{k}", "a", "b") for k in range(20)]   # 2^20 > 500k
     with pytest.raises(GridTooLarge):
         enumerate_grid(issues, budget=500_000)   # note: NOT wrapped in list()
+
+
+from src.nash import pareto_frontier
+from src.utility import UtilityFunction
+
+
+def _utility_from_scalar(name: str, points: dict[str, int]) -> UtilityFunction:
+    """Build a single-issue utility function for testing."""
+    from src.models import IssueType, OutcomeValue
+    from src.utility import IssueDefinition, ValueMap
+
+    domain = [OutcomeValue.from_raw(k) for k in points]
+    return UtilityFunction(
+        issues=[
+            IssueDefinition(
+                name=name,
+                type=IssueType.DERIVED,
+                domain=domain,
+                value_map=ValueMap(entries={k: v for k, v in points.items()}),
+                reservation_value_pence=0,
+            )
+        ]
+    )
+
+
+def test_pareto_frontier_two_party_linear():
+    # 3 settlements on one issue. Utilities directly read from value_map.
+    # A's value map prefers "x" (10), B's prefers "z" (10). "y" is a 5/5 compromise.
+    u_a = _utility_from_scalar("issue", {"x": 10, "y": 5, "z": 0})
+    u_b = _utility_from_scalar("issue", {"x": 0, "y": 5, "z": 10})
+    settlements = [{"issue": "x"}, {"issue": "y"}, {"issue": "z"}]
+    frontier = pareto_frontier(settlements, u_a, u_b)
+    # All three are on the frontier (no one dominates another).
+    assert len(frontier) == 3
+
+
+def test_pareto_frontier_drops_dominated():
+    # Four settlements: "best", "dom", "also_best", "also_dom".
+    # "dom" is strictly worse than "best" for both parties.
+    u_a = _utility_from_scalar("k", {"best": 10, "dom": 3, "also_best": 5, "also_dom": 2})
+    u_b = _utility_from_scalar("k", {"best": 5, "dom": 2, "also_best": 10, "also_dom": 4})
+    settlements = [{"k": x} for x in ["best", "dom", "also_best", "also_dom"]]
+    frontier = pareto_frontier(settlements, u_a, u_b)
+    keys = {s["k"] for s in frontier}
+    assert keys == {"best", "also_best"}
+
+
+def test_pareto_frontier_handles_ties():
+    # Two settlements with identical utility for both parties. Both are on the frontier.
+    u_a = _utility_from_scalar("k", {"x": 5, "y": 5})
+    u_b = _utility_from_scalar("k", {"x": 5, "y": 5})
+    frontier = pareto_frontier([{"k": "x"}, {"k": "y"}], u_a, u_b)
+    assert len(frontier) == 2

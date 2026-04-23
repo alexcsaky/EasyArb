@@ -44,3 +44,33 @@ def _enumerate_grid_iter(issues: list[IssueDefinition]) -> Iterator[dict[str, st
     names = [issue.name for issue in issues]
     for combo in product(*domains):
         yield dict(zip(names, combo, strict=True))
+
+
+def pareto_frontier(
+    settlements: list[dict[str, str]],
+    u_a: "UtilityFunction",
+    u_b: "UtilityFunction",
+) -> list[dict[str, str]]:
+    """Return the Pareto-efficient subset of `settlements`.
+
+    Algorithm (addendum §6): sort descending by u_A; within equal u_A, sort
+    descending by u_B; scan once tracking running max u_B seen so far;
+    any settlement whose u_B is strictly less than the running max is
+    dominated.
+    """
+    from src.utility import UtilityFunction  # local to avoid circular issues
+
+    scored = [
+        (u_a.total_contribution(s), u_b.total_contribution(s), s)
+        for s in settlements
+    ]
+    # Descending by u_A, then descending by u_B for tie stability.
+    scored.sort(key=lambda t: (-t[0], -t[1]))
+
+    frontier: list[dict[str, str]] = []
+    running_max_b = None
+    for ua, ub, s in scored:
+        if running_max_b is None or ub >= running_max_b:
+            frontier.append(s)
+            running_max_b = ub
+    return frontier
