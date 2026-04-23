@@ -5,8 +5,10 @@ from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import ValidationError as _ValidationError
 
+from web.demo_data import PARTY_A_AUTOFILL
 from web.state import (
     DisputeContext,
+    PartyInputs,
     WizardSession,
     get_or_create,
 )
@@ -385,3 +387,24 @@ async def step_8_get(request: Request):
     )
     _set_cookie_if_new(rendered, session, is_new)
     return rendered
+
+
+# ---------------------------------------------------------------------------
+# Autofill endpoints (canonical persona data for demos)
+# ---------------------------------------------------------------------------
+
+
+@router.post("/autofill/party_a")
+async def autofill_party_a(request: Request):
+    session, is_new = _session_from_request(request)
+    if session.active_role not in ("shared", "party_a"):
+        # Don't overwrite party_a data once Party A is sealed.
+        redir = RedirectResponse(url=f"/step/{session.current_step}", status_code=303)
+        _set_cookie_if_new(redir, session, is_new)
+        return redir
+    session.active_role = "party_a"
+    session.party_a_draft = PartyInputs(**PARTY_A_AUTOFILL)
+    session.current_step = 4
+    redir = RedirectResponse(url="/step/4", status_code=303)
+    _set_cookie_if_new(redir, session, is_new)
+    return redir
