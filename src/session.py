@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from src.delegate import DelegateSubmission
+from src.logger import PrivacyTag, append_event_to_file, make_event
 from src.models import Party
 
 
@@ -51,12 +52,31 @@ class Session:
     def dir(self) -> Path:
         return self.base_dir / self.session_id
 
+    @property
+    def log_path(self) -> Path:
+        return self.dir / "log.jsonl"
+
+    def log_event(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        privacy_map: dict[str, PrivacyTag],
+    ) -> None:
+        """Append a privacy-tagged structured event to the session log."""
+        entry = make_event(event_type, payload, privacy_map)
+        append_event_to_file(self.log_path, entry)
+
     @classmethod
     def create(cls, session_id: str, scenario_name: str, base_dir: Path) -> "Session":
         base_dir = Path(base_dir)
         (base_dir / session_id).mkdir(parents=True, exist_ok=True)
         s = cls(session_id, scenario_name, base_dir, Phase.ELICITATION)
         s._persist_session_json()
+        s.log_event(
+            "session_created",
+            {"session_id": session_id, "scenario_name": scenario_name},
+            {"session_id": PrivacyTag.PUBLIC, "scenario_name": PrivacyTag.PUBLIC},
+        )
         return s
 
     @classmethod
@@ -95,6 +115,21 @@ class Session:
         # Role file first, then session.json.
         self._atomic_write_json(self.dir / role_file, payload)
         self._persist_session_json()
+        # Log the submission: party is public, utility + batna are party-private.
+        priv_tag = PrivacyTag.PRIVATE_A if submission.party is Party.A else PrivacyTag.PRIVATE_B
+        self.log_event(
+            "submission_recorded",
+            {
+                "party": submission.party.value,
+                "utility_json": submission.utility_json,
+                "batna_pence": submission.batna_pence,
+            },
+            {
+                "party": PrivacyTag.PUBLIC,
+                "utility_json": priv_tag,
+                "batna_pence": priv_tag,
+            },
+        )
 
     def _atomic_write_json(self, path: Path, data: dict) -> None:
         """Write then rename — avoids partial writes on interrupt."""
@@ -113,5 +148,11 @@ class Session:
         self._atomic_write_json(self.dir / "session.json", payload)
 
     def set_phase(self, phase: Phase) -> None:
+        prior = self.phase
         self.phase = phase
         self._persist_session_json()
+        self.log_event(
+            "phase_transition",
+            {"from": prior.value, "to": phase.value},
+            {"from": PrivacyTag.PUBLIC, "to": PrivacyTag.PUBLIC},
+        )

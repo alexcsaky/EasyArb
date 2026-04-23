@@ -63,3 +63,26 @@ def test_session_corrupt_when_session_json_ahead_of_role_files(tmp_path):
     }))
     with pytest.raises(SessionCorrupt):
         Session.load(session_id="corrupt", base_dir=tmp_path)
+
+
+def test_session_writes_log_events_for_material_transitions(tmp_path):
+    """Logger is wired into Session: create + record_submission + set_phase all log."""
+    from src.delegate import DelegateSubmission
+    from src.models import Party
+
+    s = Session.create(session_id="log-test", scenario_name="sme_payment", base_dir=tmp_path)
+    s.record_submission(DelegateSubmission(
+        party=Party.A, utility_json={"issues": []}, batna_pence=0,
+    ))
+    s.set_phase(Phase.PHASE_1)
+
+    log_path = tmp_path / "log-test" / "log.jsonl"
+    assert log_path.exists()
+    lines = [json.loads(line) for line in log_path.read_text().splitlines() if line]
+    events = [line["event"] for line in lines]
+    assert "session_created" in events
+    assert "submission_recorded" in events
+    assert "phase_transition" in events
+    # Privacy tags present on each.
+    for line in lines:
+        assert "_privacy" in line
