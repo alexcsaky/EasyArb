@@ -8,9 +8,16 @@ genuinely extract information.
 from __future__ import annotations
 
 from enum import Enum
+from pathlib import Path
 from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict
+
+from src.clients import RoleClient
+from src.personas import PersonaDefinition
+
+
+_PERSONA_PROMPT_PATH = Path(__file__).parent.parent / "prompts" / "persona_respond.md"
 
 
 class QuestionIntent(str, Enum):
@@ -52,3 +59,27 @@ class Principal:
 
     def respond(self, question: str, intent: QuestionIntent) -> str:
         return self._backend.respond(question, intent)
+
+
+class PersonaBackend:
+    """LLM-driven principal responding as a persona."""
+    def __init__(self, client: RoleClient, persona: PersonaDefinition):
+        self._client = client
+        self._persona = persona
+        self._prompt_template = _PERSONA_PROMPT_PATH.read_text(encoding="utf-8")
+
+    def respond(self, question: str, intent: QuestionIntent) -> str:
+        filled = (
+            self._prompt_template
+            .replace("{{persona_json}}", self._persona.model_dump_json())
+            .replace("{{intent}}", intent.value)
+            .replace("{{question}}", question)
+        )
+        response = self._client.anthropic.messages.create(
+            model="claude-opus-4-7",
+            max_tokens=1024,
+            system=self._client.system_prompt_base,
+            messages=[{"role": "user", "content": filled}],
+            temperature=0.2,
+        )
+        return response.content[0].text
