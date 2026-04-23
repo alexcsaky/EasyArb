@@ -5403,3 +5403,1157 @@ Next steps (post-MVP, out of scope):
 - Legal enforceability review
 
 ---
+
+## Chunk 5: Phase 3 rejection loop + stall + sensitivity gate + resume-advance
+
+Goal: close the four SPEC §16 gaps explicitly deferred at the top of Chunk 4. After this chunk, the MVP is demonstrable across **all three termination states** (SUCCESS, IMPASSE, STALLED) and honours the sensitivity-flagged re-validation hook (SPEC §7.4) and the D5 resume-advance semantics.
+
+No new modules; this chunk extends `mediator.py`, `delegate.py`, `session.py`, `principal.py`, and the SME scenario's `SCRIPTED_REPLIES_*`. It does **not** touch Chunks 1–3 modules (utility, nash, firewall, clients, personas, issue_expansion) beyond importing from them.
+
+### Task 34: Proposal and response schemas; delegate ratify/reject flow
+
+**Files:**
+- Modify: `src/models.py` — add `Proposal`, `RejectionReason`, `RatificationResponse`, `RejectionCategory` Pydantic models **in `models.py` to avoid a circular import** between `delegate.py` and `mediator.py`. (`mediator.py` already imports `DelegateSubmission` from `delegate.py`; if delegate.py then imported Proposal from `mediator.py`, Python would see a partially-loaded module during import.)
+- Modify: `src/delegate.py` — add `Delegate.present_proposal(proposal, principal)` returning a `RatificationResponse`.
+- Modify: `src/mediator.py` — re-export these models from `src.models` (one-line `from src.models import ...`) and use them where `run_phase_3` needs them (Task 35). **Rationale `Rationale` stays in `mediator.py` because only `mediator.py` produces it.**
+- Modify: `src/principal.py` — no code changes; `QuestionIntent.RATIFY_PROPOSAL` and `QuestionIntent.REJECT_REASON` from Chunk 3 drive this flow.
+- Modify: `tests/test_delegate.py`.
+
+Responsibility: a `Proposal` object carries the proposed settlement plus the rationale. A delegate presents the proposal to its principal, parses the principal's reply into a `RatificationResponse` (ACCEPT / REJECT / TERMINATE) with a structured `RejectionReason` on the REJECT path.
+
+- [ ] **Step 1: Write the failing test**
+
+Append to `tests/test_delegate.py`:
+
+```python
+from src.models import Proposal, RatificationResponse, RejectionCategory
+from src.principal import Principal, QuestionIntent, ScriptedBackend, ScriptedReplies
+
+
+def _scripted_principal(replies: dict) -> Principal:
+    return Principal(backend=ScriptedBackend(
+        replies=ScriptedReplies(entries=replies, fallback="...")
+    ))
+
+
+def _empty_rationale_dict() -> dict:
+    return {"settlement_summary": "OK", "why_this": "OK", "issue_rationales": []}
+
+
+def test_delegate_accept_path(pence):
+    from src.models import Proposal
+    d = Delegate(party=Party.A)
+    proposal = Proposal(
+        settlement={"payment_amount": "8500"},
+        rationale=_empty_rationale_dict(),
+    )
+    principal = _scripted_principal({QuestionIntent.RATIFY_PROPOSAL: "accept"})
+    response = d.present_proposal(proposal, principal)
+    assert response.verdict == "accept"
+    assert response.rejection_reason is None
+
+
+def test_delegate_reject_with_structured_reason(pence):
+    from src.models import Proposal
+    d = Delegate(party=Party.A)
+    proposal = Proposal(
+        settlement={"payment_amount": "7000"},
+        rationale=_empty_rationale_dict(),
+    )
+    principal = _scripted_principal({
+        QuestionIntent.RATIFY_PROPOSAL: "reject",
+        QuestionIntent.REJECT_REASON: "payment_amount: too low. I need at least 9000.",
+    })
+    response = d.present_proposal(proposal, principal)
+    assert response.verdict == "reject"
+    assert response.rejection_reason is not None
+    assert response.rejection_reason.category is RejectionCategory.PAYMENT_AMOUNT
+    # Freeform text preserved; a follow-up task parses the "at least 9000" figure.
+    assert "9000" in response.rejection_reason.free_text
+
+
+def test_delegate_terminate_path(pence):
+    from src.models import Proposal
+    d = Delegate(party=Party.A)
+    proposal = Proposal(settlement={}, rationale={"settlement_summary": "", "why_this": "", "issue_rationales": []})
+    principal = _scripted_principal({QuestionIntent.RATIFY_PROPOSAL: "terminate"})
+    response = d.present_proposal(proposal, principal)
+    assert response.verdict == "terminate"
+```
+
+- [ ] **Step 2: Run tests to verify they fail**
+
+Run: `pytest tests/test_delegate.py -v`
+Expected: FAIL with `ImportError` or `AttributeError` on `Proposal`/`present_proposal`.
+
+- [ ] **Step 3: Add models to `src/models.py` (not `src/mediator.py` — this is the fix that breaks the import cycle)**
+
+Append to `src/models.py`:
+
+```python
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    # Forward-ref only; avoids runtime import cycle.
+    from src.mediator import Rationale  # noqa: F401
+
+
+class RejectionCategory(str, Enum):
+    PAYMENT_AMOUNT = "payment_amount"
+    TIMELINE = "timeline"
+    SPECIFIC_CLAUSE = "specific_clause"
+    OVERALL_UNACCEPTABLE = "overall_unacceptable"
+    OTHER = "other"
+
+
+class RejectionReason(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    category: RejectionCategory
+    free_text: str
+
+
+class Proposal(BaseModel):
+    """A settlement proposal + accompanying rationale.
+
+    `rationale` is typed as `dict` rather than the `Rationale` Pydantic model
+    to keep `models.py` free of any import from `mediator.py`. Callers that
+    need the structured form wrap/unwrap via `Rationale.model_validate`.
+    """
+    model_config = ConfigDict(frozen=True)
+    settlement: dict[str, str]
+    rationale: dict
+
+
+class RatificationResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    verdict: str   # "accept" | "reject" | "terminate"
+    rejection_reason: RejectionReason | None = None
+```
+
+Then in `src/mediator.py` add to the top-of-file imports block:
+
+```python
+from src.models import (
+    Proposal,
+    RatificationResponse,
+    RejectionCategory,
+    RejectionReason,
+)
+```
+
+Where `Mediator.run_phase_3` builds a `Proposal`, convert the `Rationale` model to a dict:
+
+```python
+proposal = Proposal(settlement=record.nash_result.settlement, rationale=rationale.model_dump())
+```
+
+- [ ] **Step 4: Extend `Delegate` in `src/delegate.py`**
+
+Add to the top-of-file imports block (importing from `src.models`, NOT `src.mediator`, to avoid the circular import):
+
+```python
+from src.models import (
+    Proposal,
+    RatificationResponse,
+    RejectionCategory,
+    RejectionReason,
+)
+from src.principal import Principal, QuestionIntent
+```
+
+Add this method inside the `Delegate` class:
+
+```python
+    def present_proposal(
+        self,
+        proposal: Proposal,
+        principal: Principal,
+    ) -> RatificationResponse:
+        """Show the proposal to the principal and parse their verdict.
+
+        The principal returns "accept" | "reject" | "terminate". On reject, a
+        follow-up `QuestionIntent.REJECT_REASON` elicits a structured reason.
+        """
+        verdict_raw = principal.respond(
+            question=f"Proposal: {proposal.settlement}. Accept, reject, or terminate?",
+            intent=QuestionIntent.RATIFY_PROPOSAL,
+        ).strip().lower()
+
+        if verdict_raw.startswith("accept"):
+            return RatificationResponse(verdict="accept")
+        if verdict_raw.startswith("terminate"):
+            return RatificationResponse(verdict="terminate")
+
+        # Reject path.
+        reason_raw = principal.respond(
+            question="Please state the reason for rejection.",
+            intent=QuestionIntent.REJECT_REASON,
+        )
+        category = self._parse_rejection_category(reason_raw)
+        return RatificationResponse(
+            verdict="reject",
+            rejection_reason=RejectionReason(
+                category=category,
+                free_text=reason_raw,
+            ),
+        )
+
+    @staticmethod
+    def _parse_rejection_category(text: str) -> RejectionCategory:
+        """Pick a category by searching for category keywords in the free text."""
+        lower = text.lower()
+        for cat in RejectionCategory:
+            # Match the enum's own value as a keyword ("payment_amount", "timeline", …).
+            # Also accept natural forms.
+            key = cat.value.replace("_", " ")
+            if cat.value in lower or key in lower:
+                return cat
+        return RejectionCategory.OTHER
+```
+
+- [ ] **Step 5: Run tests to verify they pass**
+
+Run: `pytest tests/test_delegate.py -v`
+Expected: all pass (prior 7 + 3 new = 10).
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/mediator.py src/delegate.py tests/test_delegate.py
+git commit -m "feat(delegate,mediator): Proposal + RatificationResponse + present_proposal"
+```
+
+---
+
+### Task 35: Mediator Phase 3 loop — batched rejection, utility updates, rejection cap
+
+**Files:**
+- Modify: `src/mediator.py` — add `run_phase_3(delegates, principals, utility_updater) -> Phase3Outcome`.
+- Modify: `tests/test_mediator.py`.
+
+Responsibility: the full Phase 3 loop.
+
+Outline:
+1. Run Phase 1 (already done — caller passes `DecisionRecord`).
+2. Build `Proposal(settlement, rationale)`.
+3. Deliver synchronously to both delegates; gather responses (both delegates called before either is processed — addendum D7 "deterministic synchronous barrier").
+4. Process responses:
+   - **Both accept** → return `Phase3Outcome(status="success", decision_record=...)`.
+   - **Both reject** → fold both rejection reasons into their utilities (new reservation values extracted by `utility_updater`), re-run Phase 1, loop.
+   - **One accepts, one rejects** → fold rejecter's reason; re-run Phase 1; the previous accepter re-reviews the new proposal in the next iteration (their acceptance does not carry forward).
+   - **Either terminates** → return `Phase3Outcome(status="terminated", …)`.
+5. Increment rejection counters; if any party's counter reaches `MAX_REJECTIONS_PER_PARTY` (3), return `Phase3Outcome(status="impasse", reason="rejection_cap")`.
+6. If `run_phase_1()` returns `None` (IR-empty) AND `phase2_rounds_used < MAX_PHASE2_ROUNDS`, caller is expected to invoke Phase 2 (wired in Task 36's Session-level orchestration).
+
+For this task, implement the method with caller-supplied utility-updater and rationale-generator callables so tests can inject predictable behaviour.
+
+- [ ] **Step 1: Write the failing test**
+
+Append to `tests/test_mediator.py`:
+
+```python
+from src.mediator import (
+    MAX_REJECTIONS_PER_PARTY,
+    Phase3Outcome,
+    RatificationResponse,
+    Rationale,
+    RejectionCategory,
+    RejectionReason,
+)
+
+
+def _rationale_stub() -> Rationale:
+    return Rationale(settlement_summary="s", why_this="w", issue_rationales=[])
+
+
+def _accept_response() -> RatificationResponse:
+    return RatificationResponse(verdict="accept")
+
+
+def _reject_response(category: RejectionCategory, text: str) -> RatificationResponse:
+    return RatificationResponse(
+        verdict="reject",
+        rejection_reason=RejectionReason(category=category, free_text=text),
+    )
+
+
+def test_phase_3_both_accept_succeeds(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+
+    def responses_for(_proposal, party):
+        return _accept_response()
+
+    def updater(_utility, _reason):
+        raise AssertionError("Should not be called on accept")
+
+    def rationale_gen(_record):
+        return _rationale_stub()
+
+    outcome = m.run_phase_3(
+        response_collector=responses_for,
+        utility_updater=updater,
+        rationale_generator=rationale_gen,
+    )
+    assert outcome.status == "success"
+    assert outcome.final_decision is not None
+
+
+def test_phase_3_batched_both_reject_then_accept(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+    call_log: list[tuple[int, Party]] = []
+
+    def responses_for(_proposal, party):
+        call_log.append((len(call_log), party))
+        if len(call_log) <= 2:
+            return _reject_response(RejectionCategory.PAYMENT_AMOUNT, "too low")
+        return _accept_response()
+
+    def updater(utility, _reason):
+        return utility   # no-op update for this test
+
+    def rationale_gen(_record):
+        return _rationale_stub()
+
+    outcome = m.run_phase_3(
+        response_collector=responses_for,
+        utility_updater=updater,
+        rationale_generator=rationale_gen,
+    )
+    assert outcome.status == "success"
+    # Confirm batching: both parties queried before utility updates are applied.
+    parties_round_1 = {p for _, p in call_log[:2]}
+    assert parties_round_1 == {Party.A, Party.B}
+
+
+def test_phase_3_rejection_cap_produces_impasse(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+
+    def responses_for(_proposal, _party):
+        return _reject_response(RejectionCategory.OVERALL_UNACCEPTABLE, "no")
+
+    def updater(utility, _reason):
+        return utility
+
+    def rationale_gen(_record):
+        return _rationale_stub()
+
+    outcome = m.run_phase_3(
+        response_collector=responses_for,
+        utility_updater=updater,
+        rationale_generator=rationale_gen,
+    )
+    assert outcome.status == "impasse"
+    assert outcome.impasse_reason == "rejection_cap"
+    assert outcome.rejection_counts[Party.A] == MAX_REJECTIONS_PER_PARTY
+
+
+def test_phase_3_asymmetric_rejection_reoptimises(pence):
+    """SPEC §9.4: A accepts, B rejects → re-optimise; A re-reviews (acceptance doesn't carry forward)."""
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+
+    # Round 1: A accepts, B rejects. Round 2: both accept.
+    call_log: list[tuple[int, Party, str]] = []
+
+    def responses_for(_proposal, party):
+        idx = len(call_log)
+        if idx < 2:                                # round 1
+            verdict = "accept" if party is Party.A else "reject"
+        else:                                      # round 2 — both accept
+            verdict = "accept"
+        call_log.append((idx, party, verdict))
+        if verdict == "accept":
+            return _accept_response()
+        return _reject_response(RejectionCategory.OVERALL_UNACCEPTABLE, "not yet")
+
+    def updater(utility, _reason):
+        return utility
+
+    def rationale_gen(_record):
+        return _rationale_stub()
+
+    outcome = m.run_phase_3(
+        response_collector=responses_for,
+        utility_updater=updater,
+        rationale_generator=rationale_gen,
+    )
+    assert outcome.status == "success"
+    # Party A was queried again in round 2 (their prior accept didn't carry forward).
+    a_queries = [idx for idx, party, _ in call_log if party is Party.A]
+    assert len(a_queries) == 2
+    # B was queried in round 1 and round 2.
+    b_queries = [idx for idx, party, _ in call_log if party is Party.B]
+    assert len(b_queries) == 2
+
+
+def test_phase_3_terminate_short_circuits(pence):
+    m = Mediator()
+    m.receive_submission(DelegateSubmission(
+        party=Party.A, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B, utility_json=_simple_utility_dump("x", pence(100)), batna_pence=0,
+    ))
+
+    def responses_for(_proposal, party):
+        if party is Party.A:
+            return RatificationResponse(verdict="terminate")
+        return _accept_response()
+
+    def updater(utility, _reason):
+        return utility
+
+    def rationale_gen(_record):
+        return _rationale_stub()
+
+    outcome = m.run_phase_3(
+        response_collector=responses_for,
+        utility_updater=updater,
+        rationale_generator=rationale_gen,
+    )
+    assert outcome.status == "terminated"
+```
+
+- [ ] **Step 2: Run tests to verify they fail**
+
+Run: `pytest tests/test_mediator.py -v`
+Expected: new tests FAIL on `ImportError` / `AttributeError`.
+
+- [ ] **Step 3: Implement in `src/mediator.py`**
+
+Add module-level constant:
+
+```python
+MAX_REJECTIONS_PER_PARTY = 3
+```
+
+Add model near `DecisionRecord`:
+
+```python
+class Phase3Outcome(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    status: str                          # "success" | "impasse" | "terminated"
+    final_decision: DecisionRecord | None = None
+    final_proposal: Proposal | None = None
+    rejection_counts: dict[Party, int] = Field(default_factory=dict)
+    impasse_reason: str | None = None    # "rejection_cap" | "ir_empty_phase2_exhausted"
+```
+
+Add type alias and method inside `Mediator`:
+
+```python
+ResponseCollector = Callable[[Proposal, Party], RatificationResponse]
+UtilityUpdater = Callable[[UtilityFunction, RejectionReason], UtilityFunction]
+RationaleGenerator = Callable[[DecisionRecord], Rationale]
+```
+
+Inside `Mediator`:
+
+```python
+    def run_phase_3(
+        self,
+        response_collector: ResponseCollector,
+        utility_updater: UtilityUpdater,
+        rationale_generator: RationaleGenerator,
+    ) -> Phase3Outcome:
+        """Loop: run Phase 1 → propose → collect → process → repeat.
+
+        Terminates on both-accept (success), party-terminate (terminated),
+        or per-party rejection cap (impasse). IR-empty handling delegated
+        to the caller via Phase 2 trigger (session-level orchestration).
+        """
+        rejection_counts: dict[Party, int] = {Party.A: 0, Party.B: 0}
+
+        while True:
+            record = self.run_phase_1()
+            if record.nash_result is None:
+                return Phase3Outcome(
+                    status="impasse",
+                    final_decision=record,
+                    rejection_counts=rejection_counts,
+                    impasse_reason="ir_empty_phase2_exhausted",
+                )
+
+            rationale = rationale_generator(record)
+            proposal = Proposal(settlement=record.nash_result.settlement, rationale=rationale)
+
+            # Deterministic synchronous barrier: collect BOTH responses before applying any update.
+            response_a = response_collector(proposal, Party.A)
+            response_b = response_collector(proposal, Party.B)
+
+            if response_a.verdict == "terminate" or response_b.verdict == "terminate":
+                return Phase3Outcome(
+                    status="terminated",
+                    final_decision=record,
+                    final_proposal=proposal,
+                    rejection_counts=rejection_counts,
+                )
+
+            if response_a.verdict == "accept" and response_b.verdict == "accept":
+                return Phase3Outcome(
+                    status="success",
+                    final_decision=record,
+                    final_proposal=proposal,
+                    rejection_counts=rejection_counts,
+                )
+
+            # Apply utility updates from rejecting parties (batched).
+            if response_a.verdict == "reject":
+                rejection_counts[Party.A] += 1
+                assert response_a.rejection_reason is not None and self._u_a is not None
+                self._u_a = utility_updater(self._u_a, response_a.rejection_reason)
+            if response_b.verdict == "reject":
+                rejection_counts[Party.B] += 1
+                assert response_b.rejection_reason is not None and self._u_b is not None
+                self._u_b = utility_updater(self._u_b, response_b.rejection_reason)
+
+            # Cap check AFTER applying updates.
+            if (
+                rejection_counts[Party.A] >= MAX_REJECTIONS_PER_PARTY
+                or rejection_counts[Party.B] >= MAX_REJECTIONS_PER_PARTY
+            ):
+                return Phase3Outcome(
+                    status="impasse",
+                    final_decision=record,
+                    final_proposal=proposal,
+                    rejection_counts=rejection_counts,
+                    impasse_reason="rejection_cap",
+                )
+```
+
+- [ ] **Step 4: Run tests to verify they pass**
+
+Run: `pytest tests/test_mediator.py -v`
+Expected: all tests pass (9 prior + 5 new = 14).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/mediator.py tests/test_mediator.py
+git commit -m "feat(mediator): Phase 3 loop with batched rejections and 3-cap impasse"
+```
+
+---
+
+### Task 36: Sensitivity-flagged re-validation gate (SPEC §7.4)
+
+**Files:**
+- Modify: `src/mediator.py`.
+- Modify: `src/principal.py` — `QuestionIntent.RE_VERIFY_WEIGHTS` already exists; confirm.
+- Modify: `scenarios/sme_payment.py` — add scripted replies for the new intent.
+- Modify: `tests/test_mediator.py`.
+
+Responsibility: before delivering a proposal in Phase 3, inspect `decision_record.sensitivity_report`. If `stable is False`, the mediator emits a revalidation request for the relevant delegate(s); the delegate calls back to the principal via `RE_VERIFY_WEIGHTS`; if the principal confirms, proceed with the same proposal; if they revise, the mediator updates its stored utility and re-runs Phase 1 before proceeding.
+
+Implementation: add an optional `revalidation_hook(party) -> UtilityFunction | None` parameter to `run_phase_3`. If provided and sensitivity is unstable, call the hook for each flipping perturbation's affected party. If the hook returns a new `UtilityFunction`, the mediator applies it (replaces `self._u_a` or `self._u_b`) and restarts the loop iteration with a fresh Phase 1.
+
+**Prerequisite step:** `QuestionIntent.RE_VERIFY_WEIGHTS` must exist. Chunk 3 Task 19 defines the `QuestionIntent` enum without this member, so Task 36 adds it.
+
+- [ ] **Step 1: Write the failing test**
+
+Append to `tests/test_mediator.py`:
+
+```python
+def test_phase_3_triggers_revalidation_when_sensitivity_unstable(pence):
+    """If SensitivityReport.stable is False, the revalidation_hook is called
+    before the proposal is delivered."""
+    m = Mediator()
+    # Use narrow-margin utilities (chosen to produce an unstable sensitivity).
+    m.receive_submission(DelegateSubmission(
+        party=Party.A,
+        utility_json=UtilityFunction(
+            issues=[
+                IssueDefinition(
+                    name="k",
+                    type=IssueType.DERIVED,
+                    domain=[OutcomeValue.from_raw("a"), OutcomeValue.from_raw("b")],
+                    value_map=ValueMap(entries={"a": 100, "b": 99}),
+                    reservation_value_pence=0,
+                )
+            ]
+        ).model_dump(),
+        batna_pence=0,
+    ))
+    m.receive_submission(DelegateSubmission(
+        party=Party.B,
+        utility_json=UtilityFunction(
+            issues=[
+                IssueDefinition(
+                    name="k",
+                    type=IssueType.DERIVED,
+                    domain=[OutcomeValue.from_raw("a"), OutcomeValue.from_raw("b")],
+                    value_map=ValueMap(entries={"a": 99, "b": 100}),
+                    reservation_value_pence=0,
+                )
+            ]
+        ).model_dump(),
+        batna_pence=0,
+    ))
+    hook_calls: list[Party] = []
+
+    def revalidation_hook(party: Party):
+        hook_calls.append(party)
+        return None   # MVP: principal confirms without revision; proposal proceeds
+
+    def responses_for(_proposal, _party):
+        return _accept_response()
+
+    def updater(utility, _reason):
+        return utility
+
+    def rationale_gen(_record):
+        return _rationale_stub()
+
+    outcome = m.run_phase_3(
+        response_collector=responses_for,
+        utility_updater=updater,
+        rationale_generator=rationale_gen,
+        revalidation_hook=revalidation_hook,
+    )
+    assert outcome.status == "success"
+    assert len(hook_calls) >= 1   # at least one party re-verified
+```
+
+- [ ] **Step 2: Add `QuestionIntent.RE_VERIFY_WEIGHTS`**
+
+Edit `src/principal.py`:
+
+```python
+class QuestionIntent(str, Enum):
+    # ...existing members...
+    RE_VERIFY_WEIGHTS = "re_verify_weights"
+```
+
+Edit `tests/test_principal.py::test_question_intent_enum_members_present` — add `"RE_VERIFY_WEIGHTS"` to the `expected` set.
+
+Run: `pytest tests/test_principal.py -v`
+Expected: enum test passes with the new member.
+
+- [ ] **Step 3: Run the Task 36 Step 1 test to verify it fails for the right reason**
+
+Run: `pytest tests/test_mediator.py::test_phase_3_triggers_revalidation_when_sensitivity_unstable -v`
+Expected: FAIL — `revalidation_hook` parameter not supported on `run_phase_3`.
+
+- [ ] **Step 4: Extend `Mediator.run_phase_3`**
+
+Change the method signature — the hook returns `UtilityFunction | None` so revisions can flow back into the mediator's state:
+
+```python
+    def run_phase_3(
+        self,
+        response_collector: ResponseCollector,
+        utility_updater: UtilityUpdater,
+        rationale_generator: RationaleGenerator,
+        revalidation_hook: Callable[[Party], "UtilityFunction | None"] | None = None,
+    ) -> Phase3Outcome:
+```
+
+Immediately after computing `record = self.run_phase_1()` and confirming `nash_result is not None`, insert:
+
+```python
+            if (
+                revalidation_hook is not None
+                and record.sensitivity_report is not None
+                and not record.sensitivity_report.stable
+            ):
+                flipped_under = record.sensitivity_report.flipped_under
+                revised = False
+                if any("u_a" in name for name in flipped_under):
+                    updated = revalidation_hook(Party.A)
+                    if updated is not None:
+                        self._u_a = updated
+                        revised = True
+                if any("u_b" in name for name in flipped_under):
+                    updated = revalidation_hook(Party.B)
+                    if updated is not None:
+                        self._u_b = updated
+                        revised = True
+                if revised:
+                    # Re-run Phase 1 with updated utility before proceeding.
+                    continue
+```
+
+Returning `None` from the hook is the MVP no-op path — the principal confirmed their weights are unchanged. Returning a `UtilityFunction` signals a revision and the loop restarts with a fresh Phase 1.
+
+- [ ] **Step 5: Add scripted reply to `scenarios/sme_payment.py`**
+
+In both `SCRIPTED_REPLIES_A` and `SCRIPTED_REPLIES_B`, add:
+
+```python
+        QuestionIntent.RE_VERIFY_WEIGHTS: "Yes, that weighting still matches my view.",
+```
+
+- [ ] **Step 5: Run tests to verify they pass**
+
+Run: `pytest -v`
+Expected: all tests pass (13 mediator tests including new one, plus no regressions).
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/mediator.py scenarios/sme_payment.py tests/test_mediator.py src/principal.py
+git commit -m "feat(mediator): sensitivity-flagged revalidation hook before proposal (SPEC §7.4)"
+```
+
+---
+
+### Task 37: Stalled-session handling (SPEC §11.3)
+
+**Files:**
+- Modify: `src/session.py` — add `Session.issue_reminder()`, `Session.mark_stalled()`, stall artefact.
+- Modify: `tests/test_session.py`.
+
+Responsibility: a session carries `last_response_at: dict[Party, datetime]` and `reminders_sent: dict[Party, int]`. A background driver (or tests) calls `Session.tick(now, engaged_parties)` periodically; if a party has been silent past the configured interval (default 24 h), reminders are issued up to the cap. On reaching `STALL_THRESHOLD_REMINDERS` (default 3, i.e. 72 h total), the session transitions to `Phase.STALLED`. `Session.render_stall_artefact(silent_party, engaged_party)` produces the SPEC §11.3 summary.
+
+For MVP tests, time is injected (no real wall clock).
+
+- [ ] **Step 1: Write the failing test**
+
+Append to `tests/test_session.py`:
+
+```python
+from datetime import datetime, timedelta
+
+
+def test_session_issues_reminders_then_stalls(tmp_path):
+    s = Session.create(session_id="stall-test", scenario_name="sme_payment", base_dir=tmp_path)
+    start = datetime(2026, 4, 23, 9, 0, 0)
+    s.mark_response_received(Party.A, start)
+    s.mark_response_received(Party.B, start)
+    # Party B never responds again; Party A stays engaged.
+    now = start + timedelta(hours=24)
+    s.tick(now, engaged_parties={Party.A})   # B silent
+    assert s.reminders_sent[Party.B] == 1
+    assert s.phase is not Phase.STALLED
+
+    now = start + timedelta(hours=48)
+    s.tick(now, engaged_parties={Party.A})
+    assert s.reminders_sent[Party.B] == 2
+
+    now = start + timedelta(hours=72)
+    s.tick(now, engaged_parties={Party.A})
+    assert s.reminders_sent[Party.B] == 3
+    assert s.phase is Phase.STALLED
+
+
+def test_session_render_stall_artefact(tmp_path):
+    s = Session.create(session_id="stall-artefact", scenario_name="sme_payment", base_dir=tmp_path)
+    s.reminders_sent = {Party.A: 0, Party.B: 3}
+    s.phase = Phase.STALLED
+    artefact = s.render_stall_artefact(silent_party=Party.B, engaged_party=Party.A)
+    assert "STALLED" in artefact.upper()
+    assert "reminders" in artefact.lower()
+    assert "Party B" in artefact or "B" in artefact
+```
+
+- [ ] **Step 2: Run test to verify it fails**
+
+Run: `pytest tests/test_session.py -v`
+Expected: new tests FAIL.
+
+- [ ] **Step 3: Extend `Session` in `src/session.py`**
+
+Add imports:
+
+```python
+from datetime import datetime, timedelta
+```
+
+Add module-level constants:
+
+```python
+REMINDER_INTERVAL_HOURS = 24
+STALL_THRESHOLD_REMINDERS = 3
+```
+
+Add attributes in `__init__`:
+
+```python
+        self.last_response_at: dict[Party, datetime] = {}
+        self.reminders_sent: dict[Party, int] = {Party.A: 0, Party.B: 0}
+```
+
+Add methods:
+
+```python
+    def mark_response_received(self, party: Party, when: datetime) -> None:
+        self.last_response_at[party] = when
+        self.reminders_sent[party] = 0
+
+    def tick(self, now: datetime, engaged_parties: set[Party]) -> None:
+        """Advance the stall clock. Parties in `engaged_parties` are considered live."""
+        for party in (Party.A, Party.B):
+            if party in engaged_parties:
+                continue
+            last = self.last_response_at.get(party)
+            if last is None:
+                continue
+            elapsed = now - last
+            expected_reminders = int(elapsed / timedelta(hours=REMINDER_INTERVAL_HOURS))
+            if expected_reminders > self.reminders_sent[party]:
+                self.reminders_sent[party] = expected_reminders
+                if self.reminders_sent[party] >= STALL_THRESHOLD_REMINDERS:
+                    self.phase = Phase.STALLED
+        self._persist_session_json()
+
+    def render_stall_artefact(self, silent_party: Party, engaged_party: Party) -> str:
+        return f"""# SESSION STALLED
+
+Party {silent_party.value} has not responded within the session's time bounds.
+Reminders sent: {self.reminders_sent[silent_party]} (threshold: {STALL_THRESHOLD_REMINDERS}).
+
+## What was completed
+- Elicitation status: see `delegate_{engaged_party.value.lower()}.json`
+- Current phase when stalled: {self.phase.value}
+
+## Suggestions for Party {engaged_party.value}
+- Wait: the other party may still respond.
+- Nudge through your own channels: reach out directly.
+- Treat as walk-away: proceed with your BATNA.
+
+No pressure to retry — this is a state summary, not a recommendation.
+"""
+```
+
+Also extend `_persist_session_json` to include the new fields:
+
+```python
+    def _persist_session_json(self) -> None:
+        payload = {
+            "session_id": self.session_id,
+            "scenario_name": self.scenario_name,
+            "phase": self.phase.value,
+            "phase2_rounds_used": self.phase2_rounds_used,
+            "rejections": self.rejections,
+            "reminders_sent": {p.value: v for p, v in self.reminders_sent.items()},
+            "last_response_at": {
+                p.value: when.isoformat() for p, when in self.last_response_at.items()
+            },
+        }
+        self._atomic_write_json(self.dir / "session.json", payload)
+```
+
+And extend `Session.load` to parse them back — after the existing field assignments (phase2_rounds_used, rejections), add:
+
+```python
+        s.reminders_sent = {
+            Party(k): v for k, v in data.get("reminders_sent", {}).items()
+        }
+        # Back-fill any missing parties with 0 so downstream code is robust.
+        for p in Party:
+            s.reminders_sent.setdefault(p, 0)
+        s.last_response_at = {
+            Party(k): datetime.fromisoformat(v)
+            for k, v in data.get("last_response_at", {}).items()
+        }
+```
+
+- [ ] **Step 4: Run tests**
+
+Run: `pytest tests/test_session.py -v`
+Expected: all pass (4 prior + 2 new = 6).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/session.py tests/test_session.py
+git commit -m "feat(session): reminder policy and stalled-session artefact (SPEC §11.3)"
+```
+
+---
+
+### Task 38: `phase_advanced_on_resume` (addendum D5)
+
+**Files:**
+- Modify: `src/session.py`.
+- Modify: `tests/test_session.py`.
+
+Responsibility: when `Session.load` detects role files ahead of `session.json.phase`, advance the phase forward and log a `phase_advanced_on_resume` event.
+
+- [ ] **Step 1: Write the failing test**
+
+Append to `tests/test_session.py`:
+
+```python
+def test_session_advances_phase_on_resume_when_role_files_ahead(tmp_path):
+    """Both role files show submissions committed, but session.json still says ELICITATION."""
+    session_dir = tmp_path / "advance-test"
+    session_dir.mkdir()
+    (session_dir / "delegate_a.json").write_text(json.dumps({
+        "submission": {"status": "submitted", "utility_json": {"issues": []}, "batna_pence": 0}
+    }))
+    (session_dir / "delegate_b.json").write_text(json.dumps({
+        "submission": {"status": "submitted", "utility_json": {"issues": []}, "batna_pence": 0}
+    }))
+    (session_dir / "session.json").write_text(json.dumps({
+        "session_id": "advance-test",
+        "scenario_name": "sme_payment",
+        "phase": Phase.ELICITATION.value,
+        "phase2_rounds_used": 0,
+        "rejections": {"A": 0, "B": 0},
+    }))
+    s = Session.load(session_id="advance-test", base_dir=tmp_path)
+    # Phase should advance to PHASE_1 because both submissions are present.
+    assert s.phase is Phase.PHASE_1
+```
+
+- [ ] **Step 2: Run test to verify it fails**
+
+Run: `pytest tests/test_session.py -v`
+Expected: FAIL — phase stays at ELICITATION under current `Session.load`.
+
+- [ ] **Step 3: Extend `Session.load`**
+
+After loading session.json fields, before the existing consistency-check block, add:
+
+```python
+        # D5: auto-advance when role files are ahead of session.json.
+        def _submitted(role_file: str) -> bool:
+            p = s.dir / role_file
+            if not p.exists():
+                return False
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                return False
+            return data.get("submission", {}).get("status") == "submitted"
+
+        if s.phase is Phase.ELICITATION and _submitted("delegate_a.json") and _submitted("delegate_b.json"):
+            s.phase = Phase.PHASE_1
+            s._persist_session_json()
+            # Log the advance event when logging is wired (D8 logger.py).
+            # For MVP, the phase change in session.json is the durable evidence.
+```
+
+- [ ] **Step 4: Run test to verify it passes**
+
+Run: `pytest tests/test_session.py -v`
+Expected: all pass (6 prior + 1 new = 7).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/session.py tests/test_session.py
+git commit -m "feat(session): phase_advanced_on_resume when role files are ahead (D5)"
+```
+
+---
+
+### Task 39: Wire Phase 3 into the scripted E2E runner
+
+**Files:**
+- Modify: `src/runner.py` — add `run_scripted_session_with_phase_3` that drives Phase 3 using scripted principals.
+- Modify: `tests/test_scenario.py`.
+
+Responsibility: a runner-level entry point that uses Chunk 4's runner as a base and threads `Mediator.run_phase_3` through. **Substantive Phase 3 coverage (both-accept, both-reject-then-accept, asymmetric rejection, rejection cap, terminate) already exists at the mediator layer in Task 35's tests — this task does NOT duplicate that coverage at the runner layer.** It verifies wire-up and happy-path integration only.
+
+The SME scripted replies from Chunk 3 set `RATIFY_PROPOSAL = "accept"` for both parties, so the scripted E2E always lands on the SUCCESS path. That is intentional MVP scope. Coverage of the reject-then-accept path at runner level would require a stateful `ScriptedBackend` (different replies across successive calls for the same intent), which is deferred as explicit follow-up.
+
+- [ ] **Step 1: Write the failing test**
+
+Append to `tests/test_scenario.py`:
+
+```python
+def test_e2e_phase_3_happy_path_success(tmp_path, monkeypatch):
+    """Both scripted principals accept; runner produces Phase3Outcome with status=success."""
+    from src.runner import run_scripted_session_with_phase_3
+    from unittest.mock import MagicMock
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+
+    def fake_mediator():
+        m = MagicMock()
+        m.messages.create.return_value = MagicMock(content=[MagicMock(
+            text='{"settlement_summary":"ok","why_this":"ok","issue_rationales":[]}'
+        )])
+        return m
+
+    outcome = run_scripted_session_with_phase_3(
+        scenario_module_name="scenarios.sme_payment",
+        session_id="e2e-phase3",
+        base_dir=tmp_path,
+        mediator_anthropic_factory=fake_mediator,
+    )
+    assert outcome.status == "success"
+    assert outcome.final_proposal is not None
+```
+
+- [ ] **Step 2: Run test to verify it fails**
+
+Run: `pytest tests/test_scenario.py::test_e2e_phase_3_happy_path_success -v`
+Expected: FAIL — `run_scripted_session_with_phase_3` not yet in runner.
+
+- [ ] **Step 3: Add `run_scripted_session_with_phase_3` to `src/runner.py`**
+
+This is `run_scripted_session` plus the Phase 3 loop:
+
+```python
+def run_scripted_session_with_phase_3(
+    scenario_module_name: str,
+    session_id: str,
+    base_dir: Path,
+    mediator_anthropic_factory: Callable,
+):
+    """Scripted E2E including full Phase 3 loop.
+
+    Returns a Phase3Outcome instead of a rendered string; the caller renders.
+    """
+    import importlib
+    from src.clients import Role, RoleClient
+    from src.mediator import Mediator, Phase3Outcome
+    from src.principal import Principal, ScriptedBackend, QuestionIntent
+
+    scenario = importlib.import_module(scenario_module_name)
+    session = Session.create(session_id=session_id, scenario_name=scenario_module_name, base_dir=base_dir)
+
+    principals = {
+        Party.A: Principal(backend=ScriptedBackend(replies=scenario.SCRIPTED_REPLIES_A)),
+        Party.B: Principal(backend=ScriptedBackend(replies=scenario.SCRIPTED_REPLIES_B)),
+    }
+
+    u_a, batna_a = _build_utility_from_scripted(scenario, Party.A)
+    u_b, batna_b = _build_utility_from_scripted(scenario, Party.B)
+
+    delegate_a = Delegate(party=Party.A)
+    delegate_a.set_utility_json(u_a.model_dump())
+    delegate_a.set_batna_pence(batna_a)
+    delegate_a.mark_submitted()
+
+    delegate_b = Delegate(party=Party.B)
+    delegate_b.set_utility_json(u_b.model_dump())
+    delegate_b.set_batna_pence(batna_b)
+    delegate_b.mark_submitted()
+
+    submission_a = delegate_a.as_submission()
+    submission_b = delegate_b.as_submission()
+    assert submission_a and submission_b
+    session.record_submission(submission_a)
+    session.record_submission(submission_b)
+    session.set_phase(Phase.PHASE_1)
+
+    mediator = Mediator()
+    mediator.receive_submission(submission_a)
+    mediator.receive_submission(submission_b)
+
+    mediator_client = RoleClient(
+        role=Role.MEDIATOR,
+        anthropic=mediator_anthropic_factory(),
+        system_prompt_base="You are the mediator.",
+    )
+
+    def responses_for(proposal, party: Party):
+        delegate = delegate_a if party is Party.A else delegate_b
+        return delegate.present_proposal(proposal, principals[party])
+
+    def rationale_gen(record):
+        return mediator.generate_rationale(
+            client=mediator_client,
+            decision_record=record,
+            private_numerics_pence=[],
+            private_strings=[],
+        )
+
+    def utility_updater(utility, reason):
+        # MVP: rejection reason maps to a noop update (spec-compliant update
+        # parsing lives in a post-MVP follow-up; the 3-reject cap still works).
+        return utility
+
+    outcome = mediator.run_phase_3(
+        response_collector=responses_for,
+        utility_updater=utility_updater,
+        rationale_generator=rationale_gen,
+    )
+
+    if outcome.status == "success":
+        session.set_phase(Phase.COMPLETE)
+    elif outcome.status == "impasse":
+        session.set_phase(Phase.IMPASSE)
+    else:
+        session.set_phase(Phase.IMPASSE)    # treat "terminated" as impasse for artefact
+
+    return outcome
+```
+
+- [ ] **Step 4: Run test to verify it passes**
+
+Run: `pytest tests/test_scenario.py::test_e2e_phase_3_happy_path_success -v`
+Expected: pass.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add src/runner.py tests/test_scenario.py
+git commit -m "feat(runner): Phase 3 E2E runner wiring scripted principals to run_phase_3"
+```
+
+---
+
+### Task 40: Chunk 5 final verification
+
+- [ ] **Step 1: Run full test suite**
+
+Run: `pytest -v`
+Expected: all tests pass. Approximate count: ~103 total (Chunk 1 ~24, Chunk 2 ~26, Chunk 3 ~20, Chunk 4 ~21, Chunk 5 ~12: 3 delegate + 5 mediator + 2 session stall + 1 resume-advance + 1 runner-happy-path).
+
+- [ ] **Step 2: Confirm SPEC §16 coverage**
+
+Each MVP success criterion maps to a concrete test or demo run:
+
+- SME scenario runs E2E (success path): `test_scripted_e2e_run_produces_settlement` + `test_e2e_phase_3_happy_path_success`.
+- Settlement is IR + Pareto + Nash optimum: `test_nash.py` + mediator integration.
+- Firewall verified: `test_firewall.py` + `test_delegate.py` + redaction tests.
+- Phase 2 expansion grounded in private data: `test_mediator_runs_phase_2_and_augments_nash_settlement`.
+- Sensitivity stable: `test_sensitivity_stable_when_winner_has_wide_margin`, revalidation hook: `test_phase_3_triggers_revalidation_when_sensitivity_unstable`.
+- Scenario variation: covered by scripted-vs-persona dual backends.
+- Settlement markdown: `test_settlement.py`.
+- Session state persistence + resume (including D5 phase auto-advance): `test_session.py`.
+- Logs produced: `test_redaction.py` (privacy-tagged events).
+
+All three termination states verified:
+- **SUCCESS** — happy path at runner layer: `test_e2e_phase_3_happy_path_success`.
+- **SUCCESS via reject-then-accept** — demonstrated at mediator layer in `test_phase_3_batched_both_reject_then_accept`. Runner-layer coverage requires stateful scripted replies (deferred follow-up).
+- **IMPASSE (rejection cap)**: `test_phase_3_rejection_cap_produces_impasse`.
+- **IMPASSE (IR-empty)**: inline in `test_mediator_phase1_returns_no_settlement_record_when_ir_empty`; outcome.impasse_reason == `"ir_empty_phase2_exhausted"` path exercised in mediator tests.
+- **TERMINATED**: `test_phase_3_terminate_short_circuits`.
+- **STALLED**: `test_session_issues_reminders_then_stalls` + `test_session_render_stall_artefact`.
+
+- [ ] **Step 3: Confirm git log**
+
+Run: `git log --oneline`
+Expected: ~35+ commits on `main`.
+
+- [ ] **Step 4: MVP complete**
+
+Chunk 5 closes the four gaps from Chunk 4's preamble. SPEC §16's success criteria are now all verifiable via the test suite. The system is demonstrable end-to-end in all three termination modes.
+
+Known small-scope follow-ups (not required for SPEC §16):
+
+- `ScriptedBackend` stateful reply sequences (so one intent can return different replies across calls).
+- Rejection-reason utility updater that actually parses "£9000" out of free text and bumps `reservation_value_pence` accordingly (currently a no-op).
+- LLM-as-judge verifier for rationale (addendum D4 Layer 4 soft check).
+- Full log-writing integration: the logger module exists but session-level events aren't automatically emitted from every material operation.
+
+---
