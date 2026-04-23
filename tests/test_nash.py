@@ -138,3 +138,61 @@ def test_nash_bargain_flags_low_gain():
     result = nash_bargain(settlements, u_a, u_b, batna_a=90, batna_b=90)
     assert result is not None
     assert result.low_gain_flag is True
+
+
+from src.nash import coarsen_until_budget_fits
+
+
+def test_coarsen_halves_domain_size_once_per_iteration():
+    from src.models import IssueType, OutcomeValue
+    from src.utility import IssueDefinition, ValueMap
+
+    # Monetary-anchor issue with step 500, range 0..12000 -> 25 values.
+    step = 500
+    values = list(range(0, 12001, step))
+    issue = IssueDefinition(
+        name="payment_amount",
+        type=IssueType.MONETARY_ANCHOR,
+        domain=[OutcomeValue.from_raw(v) for v in values],
+        value_map=ValueMap(entries={str(v): v * 100 for v in values}),
+        reservation_value_pence=0,
+    )
+    binary = _binary_issue("extra", "y", "n")
+    # Starting grid size: 25 * 2 = 50.  Set budget absurdly low so coarsening triggers twice.
+    coarsened, events = coarsen_until_budget_fits([issue, binary], budget=20)
+    anchor = next(i for i in coarsened if i.name == "payment_amount")
+    # After doubling step twice: step=2000 -> values 0..12000 step 2000 = 7 values. 7*2=14 <= 20.
+    assert len(anchor.domain) == 7
+    assert len(events) == 2
+
+
+def test_coarsen_noop_when_already_fits():
+    issues = [_binary_issue("x", "y", "n"), _binary_issue("z", "y", "n")]
+    coarsened, events = coarsen_until_budget_fits(issues, budget=500_000)
+    assert events == []
+    # Domain unchanged.
+    assert len(coarsened[0].domain) == 2
+
+
+def test_coarsen_raises_when_no_monetary_anchor_present():
+    # All binary DERIVED issues, grid too large, no anchor to coarsen.
+    many_binaries = [_binary_issue(f"b{i}", "y", "n") for i in range(25)]  # 2^25 > 500k
+    with pytest.raises(GridTooLarge):
+        coarsen_until_budget_fits(many_binaries, budget=500_000)
+
+
+def test_coarsen_raises_when_anchor_domain_already_at_minimum():
+    from src.models import IssueType, OutcomeValue
+    from src.utility import IssueDefinition, ValueMap
+
+    # Monetary anchor with only 2 values (cannot be coarsened further).
+    anchor = IssueDefinition(
+        name="payment",
+        type=IssueType.MONETARY_ANCHOR,
+        domain=[OutcomeValue.from_raw(0), OutcomeValue.from_raw(10000)],
+        value_map=ValueMap(entries={"0": 0, "10000": 10000 * 100}),
+        reservation_value_pence=0,
+    )
+    many_binaries = [_binary_issue(f"b{i}", "y", "n") for i in range(20)]  # 2*2^20 > 500k
+    with pytest.raises(GridTooLarge):
+        coarsen_until_budget_fits([anchor, *many_binaries], budget=500_000)

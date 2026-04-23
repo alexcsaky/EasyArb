@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from itertools import product
 from typing import Iterator
 
-from src.utility import IssueDefinition
+from src.models import IssueType, OutcomeValue
+from src.utility import IssueDefinition, ValueMap
 
 
 DEFAULT_GRID_BUDGET = 500_000
@@ -156,3 +157,83 @@ def nash_bargain(
         pareto_ir_set=pareto_ir,
         low_gain_flag=low_gain,
     )
+
+
+def _coarsen_monetary_anchor(issue: IssueDefinition) -> IssueDefinition:
+    """Double the step size of a monetary-anchor issue by keeping every other domain entry.
+
+    Endpoints: the first and last entries of the original domain are always preserved
+    (so the settlement range stays the same under coarsening). When the original domain
+    has odd length with a uniform step (the SME scenario's case: 25 → 13 → 7 values),
+    `[::2]` naturally preserves the last entry and the new step is exactly 2× the old.
+    When the original length is even, `[::2]` drops the last entry, so we append it
+    back. This preserves the range at the cost of a non-uniform final gap — acceptable
+    for the mediator (utility is defined on discrete keys, not continuous interpolation).
+    """
+    if issue.type != IssueType.MONETARY_ANCHOR:
+        raise ValueError("Can only coarsen MONETARY_ANCHOR issues")
+    if len(issue.domain) <= 2:
+        raise ValueError("Monetary anchor domain already at minimum (<= 2 values)")
+
+    new_domain = list(issue.domain[::2])
+    if issue.domain[-1] not in new_domain:
+        new_domain.append(issue.domain[-1])
+    new_keys = {v.as_key() for v in new_domain}
+    new_entries = {k: v for k, v in issue.value_map.entries.items() if k in new_keys}
+    return IssueDefinition(
+        name=issue.name,
+        type=issue.type,
+        domain=new_domain,
+        value_map=ValueMap(entries=new_entries),
+        reservation_value_pence=issue.reservation_value_pence,
+    )
+
+
+def coarsen_until_budget_fits(
+    issues: list[IssueDefinition],
+    budget: int = DEFAULT_GRID_BUDGET,
+) -> tuple[list[IssueDefinition], list[dict]]:
+    """Iteratively coarsen the monetary-anchor issue until grid size <= budget.
+
+    Returns (coarsened_issues, events) where events is a list of logged
+    coarsening events of shape {"issue": name, "old_size": n, "new_size": m}.
+    Raises GridTooLarge if the anchor cannot be coarsened enough.
+    """
+
+    def grid_size(lst: list[IssueDefinition]) -> int:
+        size = 1
+        for i in lst:
+            size *= len(i.domain)
+        return size
+
+    events: list[dict] = []
+    current = list(issues)
+    size = grid_size(current)
+    if size <= budget:
+        return current, events
+
+    # Find the monetary-anchor issue.
+    anchor_index = next(
+        (idx for idx, i in enumerate(current) if i.type == IssueType.MONETARY_ANCHOR),
+        None,
+    )
+    if anchor_index is None:
+        raise GridTooLarge(
+            f"Grid size {size} exceeds budget {budget} and no MONETARY_ANCHOR issue to coarsen"
+        )
+
+    while grid_size(current) > budget:
+        old_issue = current[anchor_index]
+        if len(old_issue.domain) <= 2:
+            raise GridTooLarge(
+                f"Grid size {grid_size(current)} exceeds budget {budget} "
+                f"and monetary anchor already at minimum domain size"
+            )
+        new_issue = _coarsen_monetary_anchor(old_issue)
+        events.append({
+            "issue": old_issue.name,
+            "old_size": len(old_issue.domain),
+            "new_size": len(new_issue.domain),
+        })
+        current[anchor_index] = new_issue
+    return current, events
