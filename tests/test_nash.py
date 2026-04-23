@@ -196,3 +196,27 @@ def test_coarsen_raises_when_anchor_domain_already_at_minimum():
     many_binaries = [_binary_issue(f"b{i}", "y", "n") for i in range(20)]  # 2*2^20 > 500k
     with pytest.raises(GridTooLarge):
         coarsen_until_budget_fits([anchor, *many_binaries], budget=500_000)
+
+
+from src.nash import sensitivity_analysis
+
+
+def test_sensitivity_stable_when_winner_has_wide_margin():
+    # "win" dominates "lose" by a huge margin; ±10% won't flip it.
+    u_a = _utility_from_scalar("k", {"win": 1000, "lose": 0})
+    u_b = _utility_from_scalar("k", {"win": 1000, "lose": 0})
+    settlements = [{"k": "win"}, {"k": "lose"}]
+    result = nash_bargain(settlements, u_a, u_b, batna_a=0, batna_b=0)
+    report = sensitivity_analysis(result, settlements, u_a, u_b, batna_a=0, batna_b=0)
+    assert report.stable is True
+    assert report.flipped_under == []
+
+
+def test_sensitivity_unstable_when_winner_narrow():
+    # "a" barely edges "b"; ±10% perturbation can flip winner.
+    u_a = _utility_from_scalar("k", {"a": 100, "b": 99})
+    u_b = _utility_from_scalar("k", {"a": 99, "b": 100})
+    settlements = [{"k": "a"}, {"k": "b"}]
+    result = nash_bargain(settlements, u_a, u_b, batna_a=0, batna_b=0)
+    report = sensitivity_analysis(result, settlements, u_a, u_b, batna_a=0, batna_b=0)
+    assert report.stable is False

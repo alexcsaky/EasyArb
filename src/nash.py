@@ -237,3 +237,64 @@ def coarsen_until_budget_fits(
         })
         current[anchor_index] = new_issue
     return current, events
+
+
+@dataclass(frozen=True)
+class SensitivityReport:
+    original_settlement: dict[str, str]
+    perturbations_tested: int
+    stable: bool
+    flipped_under: list[str]   # descriptions of perturbations that changed the winner
+
+
+def _perturb_utility(u: "UtilityFunction", factor: float) -> "UtilityFunction":
+    """Return a UtilityFunction with every value_map entry scaled by `factor`.
+
+    Rounding: contributions stay integer pence via int(round(...)).
+    """
+    from src.utility import IssueDefinition, UtilityFunction, ValueMap
+
+    new_issues: list[IssueDefinition] = []
+    for issue in u.issues:
+        new_entries = {
+            k: int(round(v * factor))
+            for k, v in issue.value_map.entries.items()
+        }
+        new_issues.append(
+            IssueDefinition(
+                name=issue.name,
+                type=issue.type,
+                domain=issue.domain,
+                value_map=ValueMap(entries=new_entries),
+                reservation_value_pence=issue.reservation_value_pence,
+            )
+        )
+    return UtilityFunction(issues=new_issues)
+
+
+def sensitivity_analysis(
+    result: NashResult,
+    settlements: list[dict[str, str]],
+    u_a: "UtilityFunction",
+    u_b: "UtilityFunction",
+    batna_a: int,
+    batna_b: int,
+) -> SensitivityReport:
+    """Perturb each party's utility by ±10% and check whether the winner flips."""
+    flipped: list[str] = []
+    scenarios = [
+        ("u_a +10%", _perturb_utility(u_a, 1.10), u_b),
+        ("u_a -10%", _perturb_utility(u_a, 0.90), u_b),
+        ("u_b +10%", u_a, _perturb_utility(u_b, 1.10)),
+        ("u_b -10%", u_a, _perturb_utility(u_b, 0.90)),
+    ]
+    for name, ua, ub in scenarios:
+        r = nash_bargain(settlements, ua, ub, batna_a, batna_b)
+        if r is None or r.settlement != result.settlement:
+            flipped.append(name)
+    return SensitivityReport(
+        original_settlement=result.settlement,
+        perturbations_tested=len(scenarios),
+        stable=(len(flipped) == 0),
+        flipped_under=flipped,
+    )
