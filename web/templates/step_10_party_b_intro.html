@@ -1,0 +1,23 @@
+{% extends "layout.html" %}
+{% block title %}EasyArb — Party B{% endblock %}
+{% block role_badge %}{% include "partials/role_badge.html" %}{% endblock %}
+{% block progress_bar %}{% include "partials/progress_bar.html" %}{% endblock %}
+{% block content %}
+  <h1 class="text-2xl font-semibold mb-4">You're now playing Party B</h1>
+  <p class="text-stone-600 mb-6 leading-relaxed">
+    Party A's side is sealed. We'll now capture Party B's position without
+    showing any of Party A's answers.
+  </p>
+  <div class="flex gap-3">
+    <form method="post" action="/step/10/advance">
+      <button type="submit" class="rounded-md bg-sky-600 text-white px-4 py-2 font-medium hover:bg-sky-700">
+        Continue as Party B
+      </button>
+    </form>
+    <form method="post" action="/autofill/party_b">
+      <button type="submit" class="rounded-md bg-stone-200 text-stone-800 px-4 py-2 font-medium hover:bg-stone-300">
+        Autofill as Party B
+      </button>
+    </form>
+  </div>
+{% endblock %}

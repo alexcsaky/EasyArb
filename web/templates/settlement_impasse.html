@@ -1,0 +1,8 @@
+{% extends "layout.html" %}
+{% block title %}EasyArb — Impasse{% endblock %}
+{% block role_badge %}{% include "partials/role_badge.html" %}{% endblock %}
+{% block progress_bar %}{% include "partials/progress_bar.html" %}{% endblock %}
+{% block content %}
+  <h1 class="text-2xl font-semibold mb-4">No settlement found</h1>
+  <article class="prose prose-stone max-w-none whitespace-pre-wrap">{{ artefact }}</article>
+{% endblock %}

@@ -1,0 +1,16 @@
+{% extends "layout.html" %}
+{% block title %}EasyArb — Seal Party A{% endblock %}
+{% block role_badge %}{% include "partials/role_badge.html" %}{% endblock %}
+{% block progress_bar %}{% include "partials/progress_bar.html" %}{% endblock %}
+{% block content %}
+  <h1 class="text-2xl font-semibold mb-4">Seal Party A</h1>
+  <p class="text-stone-600 mb-6 leading-relaxed">
+    Ready to seal Party A's side? After this, you won't be able to go back and
+    edit Party A's answers — you'll play Party B next, without seeing Party A's numbers.
+  </p>
+  <form method="post" action="/step/9/seal">
+    <button type="submit" class="rounded-md bg-violet-600 text-white px-4 py-2 font-medium hover:bg-violet-700">
+      Seal and continue to Party B
+    </button>
+  </form>
+{% endblock %}

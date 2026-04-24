@@ -1,0 +1,30 @@
+{% extends "layout.html" %}
+{% block title %}EasyArb — About your dispute{% endblock %}
+{% block role_badge %}{% include "partials/role_badge.html" %}{% endblock %}
+{% block progress_bar %}{% include "partials/progress_bar.html" %}{% endblock %}
+{% block content %}
+  <h1 class="text-2xl font-semibold mb-4">About your dispute</h1>
+  {% if error %}<div class="mb-4 rounded bg-rose-100 text-rose-800 px-3 py-2 text-sm">{{ error }}</div>{% endif %}
+  <form method="post" action="/step/2">
+    {% with name="party_a_name", label="Party A's name", kind="text", value=ctx.party_a_name if ctx else "" %}
+      {% include "partials/form_field.html" %}
+    {% endwith %}
+    {% with name="party_b_name", label="Party B's name", kind="text", value=ctx.party_b_name if ctx else "" %}
+      {% include "partials/form_field.html" %}
+    {% endwith %}
+    {% with name="one_line_summary", label="One-line dispute summary", kind="text",
+            placeholder="Consultancy invoice dispute over project deliverables",
+            value=ctx.one_line_summary if ctx else "" %}
+      {% include "partials/form_field.html" %}
+    {% endwith %}
+    {% with name="disputed_amount_pounds", label="Disputed amount (£)", kind="number",
+            help="Whole pounds, e.g. 12000 for £12,000",
+            value=(ctx.disputed_amount_pence // 100) if ctx else "" %}
+      {% include "partials/form_field.html" %}
+    {% endwith %}
+    <button type="submit"
+      class="rounded-md bg-indigo-600 text-white px-4 py-2 font-medium hover:bg-indigo-700">
+      Continue
+    </button>
+  </form>
+{% endblock %}

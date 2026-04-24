@@ -1,0 +1,26 @@
+{% extends "layout.html" %}
+{% block title %}EasyArb — Payment preferences{% endblock %}
+{% block role_badge %}{% include "partials/role_badge.html" %}{% endblock %}
+{% block progress_bar %}{% include "partials/progress_bar.html" %}{% endblock %}
+{% block content %}
+  <h1 class="text-2xl font-semibold mb-4">Payment preferences (Party A)</h1>
+  {% if error %}<div class="mb-4 rounded bg-rose-100 text-rose-800 px-3 py-2 text-sm">{{ error }}</div>{% endif %}
+  <form method="post" action="/step/4">
+    {% with name="preferred_payment_pounds", label="Preferred payment amount (£)",
+            kind="number", value=(draft.preferred_payment_pence // 100) if draft.preferred_payment_pence else "" %}
+      {% include "partials/form_field.html" %}
+    {% endwith %}
+    {% with name="walkaway_payment_pounds", label="Walk-away amount (£)", kind="number",
+            help="Below this, you'd rather escalate than settle.",
+            value=(draft.walkaway_payment_pence // 100) if draft.walkaway_payment_pence else "" %}
+      {% include "partials/form_field.html" %}
+    {% endwith %}
+    {% with name="payment_rationale", label="Why this figure?", kind="textarea",
+            value=draft.payment_rationale or "" %}
+      {% include "partials/form_field.html" %}
+    {% endwith %}
+    <button type="submit" class="rounded-md bg-indigo-600 text-white px-4 py-2 font-medium hover:bg-indigo-700">
+      Continue
+    </button>
+  </form>
+{% endblock %}

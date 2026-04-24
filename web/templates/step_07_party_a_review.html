@@ -1,0 +1,24 @@
+{% extends "layout.html" %}
+{% block title %}EasyArb — Review Party A{% endblock %}
+{% block role_badge %}{% include "partials/role_badge.html" %}{% endblock %}
+{% block progress_bar %}{% include "partials/progress_bar.html" %}{% endblock %}
+{% block content %}
+  <h1 class="text-2xl font-semibold mb-4">Review your answers (Party A)</h1>
+  <dl class="divide-y divide-stone-200">
+    <div class="py-2 flex justify-between"><dt>Preferred payment</dt><dd>£{{ (draft.preferred_payment_pence or 0) // 100 }}</dd></div>
+    <div class="py-2 flex justify-between"><dt>Walk-away</dt><dd>£{{ (draft.walkaway_payment_pence or 0) // 100 }}</dd></div>
+    <div class="py-2 flex justify-between"><dt>Rationale</dt><dd>{{ draft.payment_rationale or "—" }}</dd></div>
+    <div class="py-2 flex justify-between"><dt>Timeline</dt><dd>{{ draft.timeline_preference or "—" }}</dd></div>
+    <div class="py-2 flex justify-between"><dt>Interest</dt><dd>{{ draft.interest_preference or "—" }}</dd></div>
+    <div class="py-2 flex justify-between"><dt>Written release</dt><dd>{{ draft.written_release_preference or "—" }}</dd></div>
+    <div class="py-2 flex justify-between"><dt>BATNA option</dt><dd>{{ draft.batna_escalation or "—" }}</dd></div>
+    <div class="py-2 flex justify-between"><dt>BATNA cost</dt><dd>£{{ (draft.batna_cost_pence or 0) // 100 }}</dd></div>
+    <div class="py-2 flex justify-between"><dt>P(success)</dt><dd>{{ draft.batna_p_success }}</dd></div>
+    <div class="py-2 flex justify-between"><dt>P(collection)</dt><dd>{{ draft.batna_p_collection }}</dd></div>
+  </dl>
+  <form method="post" action="/step/7/advance" class="mt-6">
+    <button type="submit" class="rounded-md bg-indigo-600 text-white px-4 py-2 font-medium hover:bg-indigo-700">
+      Looks right, continue
+    </button>
+  </form>
+{% endblock %}

@@ -1,0 +1,24 @@
+{% extends "layout.html" %}
+{% block title %}EasyArb — Party A{% endblock %}
+{% block role_badge %}{% include "partials/role_badge.html" %}{% endblock %}
+{% block progress_bar %}{% include "partials/progress_bar.html" %}{% endblock %}
+{% block content %}
+  <h1 class="text-2xl font-semibold mb-4">You're now playing Party A</h1>
+  <p class="text-stone-600 mb-6 leading-relaxed">
+    You'll fill in Party A's side first. Their answers are private to their delegate
+    and will be sealed before Party B's side is collected. None of Party A's numbers
+    will appear when you switch roles.
+  </p>
+  <div class="flex gap-3">
+    <form method="post" action="/step/3/advance">
+      <button type="submit" class="rounded-md bg-indigo-600 text-white px-4 py-2 font-medium hover:bg-indigo-700">
+        Continue as Party A
+      </button>
+    </form>
+    <form method="post" action="/autofill/party_a">
+      <button type="submit" class="rounded-md bg-stone-200 text-stone-800 px-4 py-2 font-medium hover:bg-stone-300">
+        Autofill as Party A
+      </button>
+    </form>
+  </div>
+{% endblock %}

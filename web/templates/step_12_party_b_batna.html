@@ -1,0 +1,22 @@
+{% extends "layout.html" %}
+{% block title %}EasyArb — BATNA (Party B){% endblock %}
+{% block role_badge %}{% include "partials/role_badge.html" %}{% endblock %}
+{% block progress_bar %}{% include "partials/progress_bar.html" %}{% endblock %}
+{% block content %}
+  <h1 class="text-2xl font-semibold mb-4">If this doesn't settle, what would you do? (Party B)</h1>
+  {% if error %}<div class="mb-4 rounded bg-rose-100 text-rose-800 px-3 py-2 text-sm">{{ error }}</div>{% endif %}
+  <form method="post" action="/step/12">
+    {% with name="batna_escalation", label="Escalation option", kind="select",
+            options=[{"value":"defend_small_claims","label":"Defend in small claims"},{"value":"arbitration","label":"Arbitration"},{"value":"walk_away","label":"Walk away"}],
+            value=draft.batna_escalation or "defend_small_claims" %}{% include "partials/form_field.html" %}{% endwith %}
+    {% with name="batna_cost_pounds", label="Estimated cost (£)", kind="number",
+            value=(draft.batna_cost_pence // 100) if draft.batna_cost_pence else "" %}{% include "partials/form_field.html" %}{% endwith %}
+    {% with name="batna_duration_months", label="Estimated duration (months)", kind="number",
+            value=draft.batna_duration_months or "" %}{% include "partials/form_field.html" %}{% endwith %}
+    {% with name="batna_p_success", label="Probability of winning (0-1)", kind="number",
+            value=draft.batna_p_success or "" %}{% include "partials/form_field.html" %}{% endwith %}
+    {% with name="batna_p_collection", label="Probability of collecting if you win (0-1)", kind="number",
+            value=draft.batna_p_collection or "" %}{% include "partials/form_field.html" %}{% endwith %}
+    <button type="submit" class="rounded-md bg-sky-600 text-white px-4 py-2 font-medium hover:bg-sky-700">Continue</button>
+  </form>
+{% endblock %}

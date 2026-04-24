@@ -1,0 +1,8 @@
+{% extends "layout.html" %}
+{% block title %}EasyArb — Stalled{% endblock %}
+{% block role_badge %}{% include "partials/role_badge.html" %}{% endblock %}
+{% block progress_bar %}{% include "partials/progress_bar.html" %}{% endblock %}
+{% block content %}
+  <h1 class="text-2xl font-semibold mb-4">Session stalled</h1>
+  <p class="text-stone-600">One or both parties did not complete the process.</p>
+{% endblock %}
