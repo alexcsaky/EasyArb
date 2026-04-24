@@ -39,3 +39,12 @@ def test_party_b_screens_mirror_party_a_behaviour(client: TestClient):
         "batna_p_collection": "1.0",
     }, follow_redirects=False)
     assert r12.status_code == 303
+
+
+def test_step13_confirm_incomplete_inputs_returns_400(client: TestClient):
+    """Spec §8 test 15: POST /step/13/confirm with incomplete Party B draft
+    returns 400 rather than silently invoking the mediator."""
+    _seed_and_seal_party_a(client)
+    # party_b_draft is empty (no step 11 / 12 POSTs) — _party_b_complete fails.
+    r = client.post("/step/13/confirm", follow_redirects=False)
+    assert r.status_code == 400
